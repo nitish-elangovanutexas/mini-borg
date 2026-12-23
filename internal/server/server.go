@@ -184,5 +184,6 @@ func (c *controlService) Status(context.Context, *raftpb.StatusRequest) (*raftpb
 		Applied:   uint64(st.Applied),
 		Commands:  commands,
 		Digest:    digest,
+		Snapshot:  uint64(st.Snapshot.Index),
 	}, nil
 }

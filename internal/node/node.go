@@ -16,8 +16,9 @@ import (
 var (
 	// ErrStopped is returned once the node has stopped.
 	ErrStopped = errors.New("node: stopped")
-	// ErrUnknownOutcome means the wait for a proposal ended early. The command
-	// may or may not take effect later.
+	// ErrUnknownOutcome means the wait for a proposal ended early, or that this node
+	// skipped the entry because it received a snapshot. The command may or may not
+	// have taken effect or do so later.
 	ErrUnknownOutcome = errors.New("node: outcome unknown")
 )
 
@@ -44,6 +45,9 @@ func (t systemTicker) C() <-chan time.Time { return t.Ticker.C }
 // NewTicker implements Clock.
 func (SystemClock) NewTicker(d time.Duration) Ticker { return systemTicker{time.NewTicker(d)} }
 
+// DefaultSnapshotEvery is the default number of entries between snapshots.
+const DefaultSnapshotEvery = 10_000
+
 // Config configures a Node. Zero durations select the defaults.
 type Config struct {
 	ID    raft.NodeID
@@ -56,6 +60,10 @@ type Config struct {
 	// ElectionTimeout is the minimum time without a leader before a node
 	// campaigns; actual timeouts are random in [t, 2t). Default 200ms.
 	ElectionTimeout time.Duration
+
+	// Compaction defaults to a snapshot every DefaultSnapshotEvery entries that keeps
+	// the latest tenth of them in memory.
+	Compaction Compaction
 
 	Clock  Clock        // default SystemClock
 	Logger *slog.Logger // default slog.Default()
@@ -81,6 +89,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.ElectionTimeout == 0 {
 		c.ElectionTimeout = defaultElection
+	}
+	if c.Compaction == (Compaction{}) {
+		c.Compaction = Compaction{Every: DefaultSnapshotEvery, Keep: DefaultSnapshotEvery / 10}
 	}
 	if c.Clock == nil {
 		c.Clock = SystemClock{}
@@ -116,7 +127,7 @@ func Start(cfg Config, storage Storage, transport Transport, sm StateMachine) (*
 		HeartbeatTicks:       int(cfg.HeartbeatInterval / cfg.TickInterval),
 		MaxEntriesPerMessage: maxEntriesPerMessage,
 		Rand:                 rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
-	}, storage, transport, sm)
+	}, cfg.Compaction, storage, transport, sm)
 	if err != nil {
 		return nil, err
 	}

@@ -282,6 +282,48 @@ func TestInvalidCommandsAreRejected(t *testing.T) {
 	f.requireState(TaskID{job, 0}, Pending, 0)
 }
 
+// A replica that starts from a snapshot must continue exactly like one that
+// applied every command itself, including the memory of past requests.
+func TestRestoredStateContinuesAlike(t *testing.T) {
+	f := newFixture(t)
+	a, b := f.worker("a", 1000), f.worker("b", 1000)
+	job := spec("job", 300, 5)
+	session := f.must(Command{OpenSession: true})
+	submit := Command{Session: session, Seq: 1, Submit: &job}
+	id := JobID(f.must(submit))
+	f.apply(place(TaskID{id, 0}, "a", a))
+	f.apply(place(TaskID{id, 1}, "a", a))
+	f.apply(place(TaskID{id, 2}, "b", b))
+	f.apply(exited("a", a, TaskID{id, 0}, 1, 0))
+	f.stop(f.submit(spec("other", 1, 1)))
+	f.apply(Command{Lost: &Lost{"b", b}})
+
+	restored := &fixture{t: t, m: NewMachine(), i: f.i}
+	if err := restored.m.Restore(f.m.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	for step, c := range []Command{
+		{},
+		submit,
+		place(TaskID{id, 2}, "a", a),
+		place(TaskID{id, 3}, "a", a),
+		place(TaskID{id, 4}, "a", a), // no room
+		exited("a", a, TaskID{id, 1}, 1, 1),
+		{Session: session, Seq: 2, Stop: id},
+		{Register: &Registration{Worker: "a", Capacity: Resources{1, 1}}},
+	} {
+		if x, y := f.apply(c), restored.apply(c); x != y {
+			t.Errorf("step %d: results %+v and %+v", step, x, y)
+		}
+		if x, y := f.m.Snapshot(), restored.m.Snapshot(); !bytes.Equal(x, y) {
+			t.Fatalf("step %d: states differ:\n%s\n%s", step, x, y)
+		}
+	}
+	if err := restored.m.Restore([]byte("{")); err == nil {
+		t.Error("a broken snapshot was accepted")
+	}
+}
+
 func TestEncodeIsDeterministic(t *testing.T) {
 	build := func() []byte {
 		f := newFixture(t)

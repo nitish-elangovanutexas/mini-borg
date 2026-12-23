@@ -59,6 +59,9 @@ type Options struct {
 	// these windows, and they are where the commit rule and vote persistence
 	// matter.
 	ElectionCrash float64
+	// Compaction is far more frequent than in production, so that short runs
+	// contain many snapshots.
+	Compaction node.Compaction
 }
 
 func randomOptions(rng *rand.Rand) Options {
@@ -80,6 +83,10 @@ func randomOptions(rng *rand.Rand) Options {
 		Partitions:    rng.IntN(4) != 0,
 		FaultInterval: 50*ms + rng.Int64N(600*ms),
 		ElectionCrash: maybe(0.5, 0.6),
+		Compaction: node.Compaction{
+			Every: []int{0, 3, 10, 40}[rng.IntN(4)],
+			Keep:  []int{0, 2, 10}[rng.IntN(3)],
+		},
 	}
 }
 
@@ -91,6 +98,7 @@ type Stats struct {
 	Partitions, OneWayPartitions         int
 	Delivered, Dropped, Duplicated       int
 	Truncations                          int // counts only logs that got shorter
+	SnapshotsTaken, SnapshotsInstalled   int
 	OpsCompleted, OpsUnknown             int
 	OpsRejected, OpsRetried              int
 
@@ -113,6 +121,8 @@ func (s *Stats) add(o Stats) {
 	s.Dropped += o.Dropped
 	s.Duplicated += o.Duplicated
 	s.Truncations += o.Truncations
+	s.SnapshotsTaken += o.SnapshotsTaken
+	s.SnapshotsInstalled += o.SnapshotsInstalled
 	s.OpsCompleted += o.OpsCompleted
 	s.OpsUnknown += o.OpsUnknown
 	s.OpsRejected += o.OpsRejected
@@ -172,10 +182,11 @@ type World struct {
 type simNode struct {
 	w       *World
 	id      raft.NodeID
-	disk    disk
+	disk    *disk
 	replica *node.Replica // nil while crashed
 	app     app
-	applied []raft.Index // commands applied by this incarnation
+	applied raft.Index   // the state machine contains everything up to here
+	stored  raft.Index   // the snapshot found on disk at the latest start
 	ledTerm raft.Term    // latest term this node was seen leading
 	checked checkedState // what the checker last saw of this node
 
@@ -216,7 +227,7 @@ func Run(newLoad func(*World) workload, seed uint64, trace func(string)) (stats 
 func (w *World) start() {
 	for i := range w.opts.Nodes {
 		n := &simNode{w: w, id: raft.NodeID(i + 1)}
-		n.disk.failing = n.spendIO
+		n.disk = newDisk(n.spendIO)
 		w.nodes = append(w.nodes, n)
 		w.cut = append(w.cut, make([]bool, w.opts.Nodes))
 	}
@@ -299,6 +310,9 @@ func (w *World) converged() bool {
 	first := w.nodes[0].replica.Status()
 	for _, n := range w.nodes {
 		st := n.replica.Status()
+		if n.flushPending {
+			return false // a received snapshot counts as applied, but is not loaded yet
+		}
 		if st.Applied != st.LastIndex || st.Applied != first.Applied || st.Term != first.Term {
 			return false
 		}
@@ -339,7 +353,7 @@ func (n *simNode) start() {
 	n.incarnation++
 	n.dead = false
 	n.flushPending = false
-	n.applied = nil
+	n.applied = 0
 	n.app = n.w.load.newApp(n)
 	n.tick = n.w.between(tickInterval*8/10, tickInterval*12/10)
 
@@ -348,7 +362,7 @@ func (n *simNode) start() {
 	if n.w.opts.Crashes && !n.w.quiescing && n.w.rng.IntN(8) == 0 {
 		n.ioBudget = 1 + n.w.rng.IntN(3)
 	}
-	log, err := wal.New(n.disk.open())
+	log, err := wal.New(n.disk)
 	if err != nil {
 		if errors.Is(err, errPowerLoss) {
 			n.w.stats.CrashesDuringRecovery++
@@ -358,6 +372,7 @@ func (n *simNode) start() {
 		n.w.fail(fmt.Errorf("node %d cannot recover: %w", n.id, err))
 		return
 	}
+	n.stored = log.State().Snapshot.ID.Index
 	var peers []raft.NodeID
 	for _, p := range n.w.nodes {
 		peers = append(peers, p.id)
@@ -369,7 +384,7 @@ func (n *simNode) start() {
 		HeartbeatTicks:       heartbeatTicks,
 		MaxEntriesPerMessage: n.w.opts.MaxEntries,
 		Rand:                 rand.New(rand.NewPCG(n.w.rng.Uint64(), 0)),
-	}, log, n, n)
+	}, n.w.opts.Compaction, log, n, n)
 	if err != nil {
 		n.w.fail(fmt.Errorf("node %d cannot start: %w", n.id, err))
 		return
@@ -417,7 +432,7 @@ func (n *simNode) flush() {
 		n.w.fail(fmt.Errorf("node %d: %w", n.id, err))
 	default:
 		n.observe()
-		if err := checkApplied(n.replica.Status(), n.replica.Entries(), n.applied); err != nil {
+		if err := n.w.check.allApplied(n.id, n.applied, n.replica.Status().Applied); err != nil {
 			n.w.fail(err)
 		}
 		n.app.flushed()
@@ -495,11 +510,40 @@ func (n *simNode) crash() {
 
 // Apply implements node.StateMachine.
 func (n *simNode) Apply(e raft.Entry) any {
-	if err := n.w.check.onApply(n.id, e); err != nil {
+	out := n.app.Apply(e)
+	if err := n.w.check.onApply(n.id, n.applied, e, out); err != nil {
 		n.w.fail(err)
 	}
-	n.applied = append(n.applied, e.Index)
-	return n.app.Apply(e)
+	n.applied = e.Index
+	return out
+}
+
+// Snapshot implements node.StateMachine.
+func (n *simNode) Snapshot() []byte {
+	data := n.app.Snapshot()
+	at := n.replica.Status().Applied
+	n.w.stats.SnapshotsTaken++
+	n.w.tracef("node %d takes a snapshot at %d", n.id, at)
+	if err := n.w.check.onSnapshot(n.id, at, data); err != nil {
+		n.w.fail(err)
+	}
+	return data
+}
+
+// Restore implements node.StateMachine. The snapshot comes from this node's disk
+// at the start and from the leader later.
+func (n *simNode) Restore(data []byte) error {
+	at := n.stored
+	if n.replica != nil {
+		at = n.replica.Status().Snapshot.Index
+		n.w.stats.SnapshotsInstalled++
+	}
+	if err := n.w.check.onRestore(n.id, n.applied, at, data); err != nil {
+		n.w.fail(err)
+	}
+	n.w.tracef("node %d restores the snapshot at %d", n.id, at)
+	n.applied = at
+	return n.app.Restore(data)
 }
 
 // propose hands a client request to a node. Requests to a crashed node are lost,
@@ -589,6 +633,8 @@ func (m messageTrace) String() string {
 			ids = append(ids, e.ID())
 		}
 		return s + fmt.Sprintf(" entries=%v commit=%d", ids, m.Commit)
+	case raft.MsgSnapshot:
+		return s + fmt.Sprintf(" snapshot=%d/%d", m.Snapshot.ID.Index, m.Snapshot.ID.Term)
 	case raft.MsgAppendResponse:
 		return s + fmt.Sprintf(" reject=%v match=%d conflict=%v", m.Reject, m.Match, m.Conflict)
 	default:

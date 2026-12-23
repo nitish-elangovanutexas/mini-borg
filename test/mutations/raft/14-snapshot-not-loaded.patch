@@ -1,0 +1,13 @@
+Forget to load the snapshot into the state machine after a restart.
+
+--- a/internal/node/replica.go
++++ b/internal/node/replica.go
+@@ -102,7 +102,7 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if state.Snapshot.ID.Index > 0 {
++	if state.Snapshot.ID.Index > 0 && false {
+ 		if err := sm.Restore(state.Snapshot.Data); err != nil {
+ 			return nil, fmt.Errorf("node: restore snapshot %+v: %w", state.Snapshot.ID, err)
+ 		}

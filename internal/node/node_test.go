@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,13 +20,26 @@ import (
 type journal struct {
 	events  []string
 	saveErr error
+	state   raft.PersistentState
 }
 
-func (j *journal) State() raft.PersistentState { return raft.PersistentState{} }
+func (j *journal) State() raft.PersistentState { return j.state }
 
 func (j *journal) Save(hs *raft.HardState, entries []raft.Entry) error {
 	j.events = append(j.events, "save")
 	return j.saveErr
+}
+
+func (j *journal) SaveSnapshot(state raft.PersistentState) error {
+	j.events = append(j.events, fmt.Sprintf("save snapshot %d and %d entries", state.Snapshot.ID.Index, len(state.Entries)))
+	return j.saveErr
+}
+
+func (j *journal) Snapshot() []byte { return []byte("state") }
+
+func (j *journal) Restore(data []byte) error {
+	j.events = append(j.events, "restore "+string(data))
+	return nil
 }
 
 func (j *journal) Send(raft.Message) { j.events = append(j.events, "send") }
@@ -36,7 +51,7 @@ func (j *journal) Apply(e raft.Entry) any {
 
 func newTestReplica(t *testing.T, j *journal, peers ...raft.NodeID) *Replica {
 	t.Helper()
-	r, err := NewReplica(testRaftConfig(peers...), j, j, j)
+	r, err := NewReplica(testRaftConfig(peers...), Compaction{}, j, j, j)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +113,92 @@ func TestSupersededProposal(t *testing.T) {
 	}})
 	if len(got) != 1 || !errors.Is(got[0].Err, ErrSuperseded) {
 		t.Errorf("results = %+v, want one ErrSuperseded", got)
+	}
+}
+
+// A follower that receives a snapshot must store it before it acknowledges it, and
+// load it before it applies what follows.
+func TestInstallsSnapshotInOrder(t *testing.T) {
+	j := &journal{}
+	r := newTestReplica(t, j, 1, 2, 3)
+	r.Step(raft.Message{Type: raft.MsgSnapshot, From: 2, To: 1, Term: 5, Snapshot: &raft.Snapshot{
+		ID: raft.EntryID{Index: 10, Term: 4}, Data: []byte("ten"),
+	}})
+	r.Step(raft.Message{Type: raft.MsgAppend, From: 2, To: 1, Term: 5, Prev: raft.EntryID{Index: 10, Term: 4}, Commit: 11,
+		Entries: []raft.Entry{{Index: 11, Term: 5, Data: []byte("x")}}})
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"save snapshot 10 and 1 entries", "send", "send", "restore ten", "apply"}; !slices.Equal(j.events, want) {
+		t.Errorf("events = %q, want %q", j.events, want)
+	}
+}
+
+func TestStartsFromSnapshot(t *testing.T) {
+	j := &journal{state: raft.PersistentState{
+		HardState: raft.HardState{Term: 5},
+		Snapshot:  raft.Snapshot{ID: raft.EntryID{Index: 10, Term: 4}, Data: []byte("ten")},
+	}}
+	r := newTestReplica(t, j, 1, 2, 3)
+	if want := []string{"restore ten"}; !slices.Equal(j.events, want) {
+		t.Errorf("events = %q, want %q", j.events, want)
+	}
+	if st := r.Status(); st.Applied != 10 || st.LastIndex != 10 {
+		t.Errorf("status = %+v, want everything up to 10 applied", st)
+	}
+}
+
+func TestTakesSnapshotsWhenDue(t *testing.T) {
+	j := &journal{}
+	r, err := NewReplica(testRaftConfig(1), Compaction{Every: 3, Keep: 1}, j, j, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for r.Status().Role != raft.Leader {
+		r.Tick()
+	}
+	for range 6 { // after the no-op, so the entries 2 to 7
+		if err := r.Propose([]byte("x"), func(Result) {}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for _, e := range j.events {
+		if strings.HasPrefix(e, "save snapshot") {
+			got = append(got, e)
+		}
+	}
+	if want := []string{"save snapshot 3 and 0 entries", "save snapshot 6 and 0 entries"}; !slices.Equal(got, want) {
+		t.Errorf("snapshots = %q, want %q", got, want)
+	}
+	if st := r.Status(); st.Base.Index != 5 || st.LastIndex != 7 {
+		t.Errorf("status = %+v, want the entries 6 and 7 in memory", st)
+	}
+}
+
+// The proposer must not be told anything definite about an entry that this node
+// never sees.
+func TestSnapshotMakesOutcomeUnknown(t *testing.T) {
+	j := &journal{}
+	r := newTestReplica(t, j, 1, 2, 3)
+	for r.Status().Role != raft.PreCandidate {
+		r.Tick()
+	}
+	r.Step(raft.Message{Type: raft.MsgPreVoteResponse, From: 2, To: 1, Term: 0})
+	r.Step(raft.Message{Type: raft.MsgVoteResponse, From: 2, To: 1, Term: 1})
+	var got []Result
+	if err := r.Propose([]byte("x"), func(res Result) { got = append(got, res) }); err != nil {
+		t.Fatal(err)
+	}
+	r.Step(raft.Message{Type: raft.MsgSnapshot, From: 3, To: 1, Term: 2, Snapshot: &raft.Snapshot{ID: raft.EntryID{Index: 9, Term: 2}}})
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !errors.Is(got[0].Err, ErrUnknownOutcome) {
+		t.Errorf("results = %+v, want one ErrUnknownOutcome", got)
 	}
 }
 

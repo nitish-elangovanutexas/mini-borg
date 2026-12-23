@@ -30,6 +30,9 @@ import (
 const (
 	queueLength = 256
 
+	// maxMessageSize must admit a whole snapshot, which is sent as one message.
+	maxMessageSize = 256 << 20
+
 	// gRPC's default reconnect backoff grows to two minutes, which would keep a
 	// restarted node out of the cluster for that long.
 	maxReconnectDelay = 500 * time.Millisecond
@@ -148,6 +151,7 @@ func Register(s *grpc.Server, r Receiver) {
 // keepalive pings as often as Transport does.
 func ServerOptions() []grpc.ServerOption {
 	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(maxMessageSize),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: keepaliveTime / 2, PermitWithoutStream: true}),
 	}
 }

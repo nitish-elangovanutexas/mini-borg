@@ -63,6 +63,8 @@ Raft and storage:
 | Per-follower probe and stream modes | Always waiting for an acknowledgement; always streaming | Waiting limits throughput to one batch per round trip. Always streaming to a follower with a different log makes every message in flight trigger its own rejection and resend |
 | One `Save` is one checksummed, fsynced frame | A checksum per record | A crash can then damage only the last frame. Recovery can tell a torn write, which is safe to drop, from corruption, which is not |
 | Refuse to start on corruption | Truncate at the first bad record | Truncating could forget a vote or an acknowledged entry. Losing one node is safe; a node that lies about its past is not |
+| The snapshot lives in the log file, which is replaced as a whole | A snapshot file next to a log file | With two files a crash can leave any combination of old and new, and recovery has to tell which pairs belong together. With one file there are two outcomes. The cost is that the entries after the snapshot are written once more |
+| Snapshots are taken synchronously and sent as one message | A copy-on-write state and chunked transfer, as in the paper | The state is bounded and small. Chunks need their own retries, reassembly and cleanup |
 | Reads go through the log | Leader leases or ReadIndex | Correct without any assumption about clocks. Slower, but nothing needs fast reads yet |
 | One flat `Message` struct | One Go type per RPC | Transport, traces and simulator handle one value type. The cost is that some fields are unused for some types, which `internal/raft/types.go` documents |
 
@@ -206,8 +208,8 @@ its first commit, so their seeds do not reproduce today.
 
 ## Known limits
 
-- The log is kept in memory in full and the file grows forever. Snapshots are
-  planned for milestone 3.
+- A node takes no part in anything while it writes a snapshot, and a snapshot must fit
+  into one message of 256 MiB.
 - Cluster membership is fixed.
 - A partitioned worker keeps running its tasks, so a task can run twice at the same
   time. Only the newer run is accepted. Tasks with outside effects must tolerate this.

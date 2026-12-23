@@ -16,7 +16,15 @@ type checker struct {
 	// committed[i] is the entry at index i+1 with the term in which some node
 	// first considered it committed.
 	committed []committedEntry
-	applied   map[raft.Index]raft.EntryID
+	// applied and snapshots hold what the first node got at an index. All others
+	// must get the same.
+	applied   map[raft.Index]appliedEntry
+	snapshots map[raft.Index]string
+}
+
+type appliedEntry struct {
+	id  raft.EntryID
+	out any
 }
 
 type entryFacts struct {
@@ -32,14 +40,25 @@ type committedEntry struct {
 
 func newChecker() *checker {
 	return &checker{
-		leaders: map[raft.Term]raft.NodeID{},
-		entries: map[raft.EntryID]entryFacts{},
-		applied: map[raft.Index]raft.EntryID{},
+		leaders:   map[raft.Term]raft.NodeID{},
+		entries:   map[raft.EntryID]entryFacts{},
+		applied:   map[raft.Index]appliedEntry{},
+		snapshots: map[raft.Index]string{},
 	}
 }
 
-// observe checks one node's state after an event.
+// observe checks one node's state after an event. The log starts after st.Base.
+// What came before it was replaced by a snapshot, and must have been committed.
 func (c *checker) observe(st raft.Status, log []raft.Entry) error {
+	base := st.Base
+	if base.Index > 0 {
+		if int(base.Index) > len(c.committed) || c.committed[base.Index-1].id != base {
+			return fmt.Errorf("node %d replaced entries up to %+v by a snapshot, but they were not committed", st.ID, base)
+		}
+	}
+	if base.Index > st.Snapshot.Index {
+		return fmt.Errorf("node %d forgot entries up to %d, but its snapshot covers only %d", st.ID, base.Index, st.Snapshot.Index)
+	}
 	if st.Role == raft.Leader {
 		if other, ok := c.leaders[st.Term]; ok && other != st.ID {
 			return fmt.Errorf("election safety: nodes %d and %d both led term %d", other, st.ID, st.Term)
@@ -50,10 +69,10 @@ func (c *checker) observe(st raft.Status, log []raft.Entry) error {
 	// Log matching says that an (index, term) pair identifies the entry and all
 	// entries before it. That holds for all logs if every pair ever seen always
 	// has the same content and the same predecessor.
-	prev := raft.Term(0)
+	prev := base.Term
 	for i, e := range log {
-		if e.Index != raft.Index(i+1) {
-			return fmt.Errorf("node %d stores index %d at position %d", st.ID, e.Index, i+1)
+		if want := base.Index + raft.Index(i+1); e.Index != want {
+			return fmt.Errorf("node %d stores index %d in the place of %d", st.ID, e.Index, want)
 		}
 		seen, ok := c.entries[e.ID()]
 		if !ok {
@@ -65,10 +84,11 @@ func (c *checker) observe(st raft.Status, log []raft.Entry) error {
 		prev = e.Term
 	}
 
-	if st.Commit > raft.Index(len(log)) {
-		return fmt.Errorf("node %d committed %d of only %d entries", st.ID, st.Commit, len(log))
+	if last := base.Index + raft.Index(len(log)); st.Commit < base.Index || st.Commit > last {
+		return fmt.Errorf("node %d committed up to %d with a log from %d to %d", st.ID, st.Commit, base.Index, last)
 	}
-	for i, e := range log[:st.Commit] {
+	for _, e := range log[:st.Commit-base.Index] {
+		i := int(e.Index) - 1
 		if i == len(c.committed) {
 			c.committed = append(c.committed, committedEntry{id: e.ID(), in: st.Term})
 		} else if c.committed[i].id != e.ID() {
@@ -78,7 +98,7 @@ func (c *checker) observe(st raft.Status, log []raft.Entry) error {
 	}
 
 	if st.Role == raft.Leader {
-		for i, ce := range c.committed {
+		for i, ce := range c.committed[min(int(base.Index), len(c.committed)):] {
 			if ce.in < st.Term && (i >= len(log) || log[i].ID() != ce.id) {
 				return fmt.Errorf("leader completeness: node %d leads term %d without entry %+v, committed in term %d",
 					st.ID, st.Term, ce.id, ce.in)
@@ -88,32 +108,56 @@ func (c *checker) observe(st raft.Status, log []raft.Entry) error {
 	return nil
 }
 
-// onApply checks a command handed to a state machine.
-func (c *checker) onApply(id raft.NodeID, e raft.Entry) error {
+// onApply checks a command that a node applied after everything up to before.
+func (c *checker) onApply(id raft.NodeID, before raft.Index, e raft.Entry, out any) error {
+	if e.Index <= before {
+		return fmt.Errorf("node %d applied index %d again", id, e.Index)
+	}
+	if err := c.allApplied(id, before, e.Index-1); err != nil {
+		return err
+	}
 	first, ok := c.applied[e.Index]
 	if !ok {
-		c.applied[e.Index] = e.ID()
-	} else if first != e.ID() {
-		return fmt.Errorf("state machine safety: node %d applied %+v, but another node applied %+v", id, e.ID(), first)
+		c.applied[e.Index] = appliedEntry{e.ID(), out}
+		return nil
+	}
+	if first.id != e.ID() {
+		return fmt.Errorf("state machine safety: node %d applied %+v, but another node applied %+v", id, e.ID(), first.id)
+	}
+	// Equal commands must have equal effects, also after a restart from a snapshot.
+	if first.out != out {
+		return fmt.Errorf("node %d answered %+v with %+v, but another node with %+v", id, e.ID(), out, first.out)
 	}
 	return nil
 }
 
-// checkApplied verifies that a node has applied exactly the commands of its
-// applied prefix, in order.
-func checkApplied(st raft.Status, log []raft.Entry, got []raft.Index) error {
-	n := 0
-	for _, e := range log[:st.Applied] {
-		if e.Type != raft.EntryCommand {
-			continue
+// allApplied checks that a node whose state machine contains everything up to have
+// did not skip a command up to want.
+func (c *checker) allApplied(id raft.NodeID, have, want raft.Index) error {
+	for i := have + 1; i <= want; i++ {
+		if e := c.committed[i-1].id; c.entries[e].typ == raft.EntryCommand {
+			return fmt.Errorf("node %d skipped the command %+v", id, e)
 		}
-		if n >= len(got) || got[n] != e.Index {
-			return fmt.Errorf("node %d applied indexes %v, which skips or repeats a command near %d", st.ID, got, e.Index)
-		}
-		n++
 	}
-	if n != len(got) {
-		return fmt.Errorf("node %d applied indexes %v, beyond its applied index %d", st.ID, got, st.Applied)
+	return nil
+}
+
+// onSnapshot checks a snapshot that a node took at an index.
+func (c *checker) onSnapshot(id raft.NodeID, at raft.Index, data []byte) error {
+	if first, ok := c.snapshots[at]; ok && first != string(data) {
+		return fmt.Errorf("nodes disagree on the state at %d: node %d has\n%s\nanother node has\n%s", at, id, data, first)
+	}
+	c.snapshots[at] = string(data)
+	return nil
+}
+
+// onRestore checks a snapshot that replaces the state of a node.
+func (c *checker) onRestore(id raft.NodeID, before, at raft.Index, data []byte) error {
+	if at <= before {
+		return fmt.Errorf("node %d goes back from %d to a snapshot at %d", id, before, at)
+	}
+	if taken, ok := c.snapshots[at]; !ok || taken != string(data) {
+		return fmt.Errorf("node %d loads a snapshot at %d that no node took", id, at)
 	}
 	return nil
 }

@@ -29,20 +29,24 @@ func main() {
 	peers := flag.String("peers", "", "all members, as 1=host:port,2=host:port,...")
 	data := flag.String("data", "", "directory for the write-ahead log")
 	workerTimeout := flag.Duration("worker-timeout", controller.DefaultWorkerTimeout, "silence after which a worker's tasks are given to others")
+	snapshotEvery := flag.Int("snapshot-every", node.DefaultSnapshotEvery, "log entries after which they are replaced by a snapshot")
 	flag.Parse()
-	if err := run(raft.NodeID(*id), *peers, *data, *workerTimeout); err != nil {
+	if err := run(raft.NodeID(*id), *peers, *data, *workerTimeout, *snapshotEvery); err != nil {
 		slog.Error("exiting", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(id raft.NodeID, peerList, data string, workerTimeout time.Duration) (err error) {
+func run(id raft.NodeID, peerList, data string, workerTimeout time.Duration, snapshotEvery int) (err error) {
 	peers, err := client.ParsePeers(peerList)
 	if err != nil {
 		return err
 	}
 	if workerTimeout <= 0 {
 		return errors.New("-worker-timeout must be positive")
+	}
+	if snapshotEvery <= 0 {
+		return errors.New("-snapshot-every must be positive")
 	}
 	if data == "" {
 		return errors.New("-data is required")
@@ -72,7 +76,10 @@ func run(id raft.NodeID, peerList, data string, workerTimeout time.Duration) (er
 	defer func() { err = errors.Join(err, network.Close()) }()
 
 	machine := cluster.NewMachine()
-	n, err := node.Start(node.Config{ID: id, Peers: slices.Collect(maps.Keys(peers))}, storage, network, machine)
+	n, err := node.Start(node.Config{
+		ID: id, Peers: slices.Collect(maps.Keys(peers)),
+		Compaction: node.Compaction{Every: snapshotEvery, Keep: snapshotEvery / 10},
+	}, storage, network, machine)
 	if err != nil {
 		return err
 	}

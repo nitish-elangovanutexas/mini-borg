@@ -56,13 +56,20 @@ type HardState struct {
 	Vote NodeID
 }
 
+// Snapshot replaces a prefix of the log by the application state it led to.
+type Snapshot struct {
+	// ID is the last entry that the snapshot covers. It is zero for the empty
+	// state before the first entry.
+	ID EntryID
+	// Data is opaque to Raft. Like entry data it must not be modified.
+	Data []byte
+}
+
 // PersistentState is everything a node recovers from stable storage.
 type PersistentState struct {
 	HardState HardState
-	// Base is the last entry covered by a snapshot. It is always zero today;
-	// it exists so that log compaction does not change any indexing code.
-	Base    EntryID
-	Entries []Entry
+	Snapshot  Snapshot
+	Entries   []Entry // those after the snapshot
 }
 
 // MessageType enumerates the RPCs of the protocol. Requests and responses are
@@ -79,6 +86,8 @@ const (
 	// MsgAppend is AppendEntries. With no entries it is a heartbeat.
 	MsgAppend
 	MsgAppendResponse
+	// MsgSnapshot is InstallSnapshot. It is answered by a MsgAppendResponse.
+	MsgSnapshot
 )
 
 func (t MessageType) String() string {
@@ -95,6 +104,8 @@ func (t MessageType) String() string {
 		return "Append"
 	case MsgAppendResponse:
 		return "AppendResponse"
+	case MsgSnapshot:
+		return "Snapshot"
 	default:
 		return fmt.Sprintf("MessageType(%d)", uint8(t))
 	}
@@ -117,6 +128,9 @@ type Message struct {
 	// Entries and Commit are set on MsgAppend.
 	Entries []Entry
 	Commit  Index
+
+	// Snapshot is set on MsgSnapshot.
+	Snapshot *Snapshot
 
 	// Reject is set on responses that refuse the request.
 	Reject bool
@@ -163,6 +177,10 @@ type Status struct {
 	LastIndex Index
 	Commit    Index
 	Applied   Index
+	// Base is the last entry that is no longer in memory, and Snapshot the last
+	// one that the node's snapshot covers. Base never exceeds Snapshot.
+	Base     EntryID
+	Snapshot EntryID
 }
 
 // Config configures a Raft instance.

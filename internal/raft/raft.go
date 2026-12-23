@@ -7,9 +7,10 @@
 // in this order:
 //
 //	rd, ok := r.Ready()
-//	1. durably store rd.HardState and rd.Entries   (persist)
-//	2. send rd.Messages                            (then send)
-//	3. apply rd.Committed to the state machine     (then apply)
+//	1. durably store rd.HardState, rd.Snapshot and rd.Entries   (persist)
+//	2. send rd.Messages                                         (then send)
+//	3. load rd.Snapshot into the state machine and
+//	   apply rd.Committed to it                                 (then apply)
 //	4. r.Advance(rd)
 //
 // Several inputs may be processed before one Ready. That is equivalent to
@@ -17,8 +18,9 @@
 // waits until the state it depends on, or a later state, is durable.
 //
 // Beyond the basic algorithm this package implements pre-vote, check-quorum,
-// fast conflict backtracking and a no-op entry at the start of each term.
-// Snapshots and membership changes are not implemented.
+// fast conflict backtracking, a no-op entry at the start of each term, and
+// snapshots. The driver decides when to take a snapshot and passes it to Compact.
+// Membership changes are not implemented.
 package raft
 
 import (
@@ -45,6 +47,10 @@ type Raft struct {
 	vote  NodeID
 	saved HardState
 	log   raftLog
+	// snapshot is the latest one, taken here or received. installing is set
+	// until the driver has stored and loaded a received one.
+	snapshot   Snapshot
+	installing bool
 
 	// Volatile state.
 	role   Role
@@ -66,6 +72,10 @@ type Raft struct {
 type Ready struct {
 	// HardState is non-nil if it changed and must be persisted.
 	HardState *HardState
+	// Snapshot, if not nil, was received from the leader. It replaces the state
+	// machine and everything in storage; HardState is then set as well, and
+	// Entries and Committed follow the snapshot.
+	Snapshot *Snapshot
 	// Entries must be persisted. If the stored log already has entries at or
 	// after Entries[0].Index, they are obsolete and must be replaced.
 	Entries []Entry
@@ -80,7 +90,7 @@ func New(cfg Config, state PersistentState) (*Raft, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	log, err := newLog(state.Base, state.Entries)
+	log, err := newLog(state.Snapshot.ID, state.Entries)
 	if err != nil {
 		return nil, err
 	}
@@ -97,6 +107,7 @@ func New(cfg Config, state PersistentState) (*Raft, error) {
 		vote:           state.HardState.Vote,
 		saved:          state.HardState,
 		log:            log,
+		snapshot:       state.Snapshot,
 		role:           Follower,
 	}
 	for _, p := range slices.Sorted(slices.Values(cfg.Peers)) {
@@ -151,7 +162,7 @@ func (r *Raft) Step(m Message) {
 			r.send(Message{Type: MsgPreVoteResponse, To: m.From, Reject: true})
 		case MsgVote:
 			r.send(Message{Type: MsgVoteResponse, To: m.From, Reject: true})
-		case MsgAppend:
+		case MsgAppend, MsgSnapshot:
 			r.send(Message{Type: MsgAppendResponse, To: m.From, Reject: true})
 		}
 		return
@@ -171,6 +182,8 @@ func (r *Raft) Step(m Message) {
 		r.handleAppend(m)
 	case MsgAppendResponse:
 		r.handleAppendResponse(m)
+	case MsgSnapshot:
+		r.handleSnapshot(m)
 	}
 }
 
@@ -183,7 +196,11 @@ func (r *Raft) Ready() (Ready, bool) {
 		Messages:  r.msgs,
 		Committed: r.log.slice(r.log.applied+1, r.log.commit),
 	}
-	if hs := r.hardState(); hs != r.saved {
+	if r.installing {
+		snapshot := r.snapshot
+		rd.Snapshot = &snapshot
+	}
+	if hs := r.hardState(); hs != r.saved || r.installing {
 		rd.HardState = &hs
 	}
 	if rd.HardState == nil && len(rd.Entries) == 0 && len(rd.Messages) == 0 && len(rd.Committed) == 0 {
@@ -204,6 +221,9 @@ func (r *Raft) Advance(rd Ready) {
 	r.readyPending = false
 	if rd.HardState != nil {
 		r.saved = *rd.HardState
+	}
+	if rd.Snapshot != nil {
+		r.installing = false
 	}
 	if n := len(rd.Entries); n > 0 {
 		r.log.stable = rd.Entries[n-1].Index
@@ -227,11 +247,33 @@ func (r *Raft) Status() Status {
 		LastIndex: r.log.lastIndex(),
 		Commit:    r.log.commit,
 		Applied:   r.log.applied,
+		Base:      r.log.base,
+		Snapshot:  r.snapshot.ID,
 	}
 }
 
-// Entries returns the in-memory log for inspection by tests. The caller must
-// not modify it.
+// Compact replaces the applied prefix of the log by data, the state of the
+// application after the last applied entry. It returns what storage must contain
+// from now on. It may be called only when Ready has nothing to report.
+//
+// The latest keep entries of that prefix stay in memory, so that a follower which
+// is only slightly behind does not need the whole snapshot.
+func (r *Raft) Compact(data []byte, keep int) PersistentState {
+	r.mustBeAdvanced()
+	if r.log.stable != r.log.lastIndex() || r.log.applied != r.log.commit || r.hardState() != r.saved || r.installing {
+		panic("raft: Compact with pending outputs")
+	}
+	at := r.log.applied
+	t, _ := r.log.term(at)
+	r.snapshot = Snapshot{ID: EntryID{Index: at, Term: t}, Data: data}
+	if at > r.log.base.Index+Index(keep) {
+		r.log.compactTo(at - Index(keep))
+	}
+	return PersistentState{HardState: r.saved, Snapshot: r.snapshot, Entries: r.log.slice(at+1, r.log.lastIndex())}
+}
+
+// Entries returns the log after Status().Base for inspection by tests. The caller
+// must not modify it.
 func (r *Raft) Entries() []Entry {
 	return r.log.slice(r.log.base.Index+1, r.log.lastIndex())
 }

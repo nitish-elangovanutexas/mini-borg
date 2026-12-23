@@ -1,0 +1,13 @@
+Install a snapshot that is older than what was already applied.
+
+--- a/internal/raft/replication.go
++++ b/internal/raft/replication.go
+@@ -96,7 +96,7 @@
+ func (r *Raft) handleSnapshot(m Message) {
+ 	r.followSender(m)
+ 	id := m.Snapshot.ID
+-	if t, ok := r.log.term(id.Index); id.Index <= r.log.commit {
++	if t, ok := r.log.term(id.Index); id.Index == r.log.commit {
+ 		// Late or repeated. Going back would undo commands that were applied.
+ 		id.Index = r.log.commit
+ 	} else if ok && t == id.Term {

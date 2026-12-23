@@ -373,7 +373,7 @@ func TestLeaderCountsItselfOnlyWhenDurable(t *testing.T) {
 func TestReplicationWithCompactedPrefix(t *testing.T) {
 	base := EntryID{Index: 50, Term: 3}
 	compacted := func(terms ...Term) PersistentState {
-		return PersistentState{HardState: HardState{Term: 4}, Base: base, Entries: entriesWithTerms(51, terms...)}
+		return PersistentState{HardState: HardState{Term: 4}, Snapshot: Snapshot{ID: base}, Entries: entriesWithTerms(51, terms...)}
 	}
 	c := newClusterFrom(t, 64, []PersistentState{compacted(3, 4), compacted(3, 3, 3), compacted()})
 	c.elect(1)

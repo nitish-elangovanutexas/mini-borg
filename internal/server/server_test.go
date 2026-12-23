@@ -47,6 +47,8 @@ type testCluster struct {
 	dir     string
 	members map[raft.NodeID]*member
 	client  *client.Client
+
+	compaction node.Compaction // for nodes started from now on
 }
 
 var clusters atomic.Int32
@@ -102,7 +104,7 @@ func (tc *testCluster) start(id raft.NodeID, l net.Listener) {
 		t.Fatal(err)
 	}
 	machine := cluster.NewMachine()
-	n, err := node.Start(node.Config{ID: id, Peers: slices.Collect(maps.Keys(tc.peers)), Logger: discard()}, storage, network, machine)
+	n, err := node.Start(node.Config{ID: id, Peers: slices.Collect(maps.Keys(tc.peers)), Logger: discard(), Compaction: tc.compaction}, storage, network, machine)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +233,45 @@ func TestClusterSurvivesLeaderLoss(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %v", err, all)
 	}
+}
+
+// A node that was down while its peers compacted their logs catches up from a
+// snapshot that crosses the network and both disks, and can restart from it.
+func TestNodeCatchesUpFromSnapshot(t *testing.T) {
+	t.Parallel()
+	tc := newTestCluster(t)
+	tc.compaction = node.Compaction{Every: 20, Keep: 5}
+	for id := raft.NodeID(1); id <= 3; id++ {
+		tc.stop(id)
+		tc.start(id, nil)
+	}
+	tc.startWorker("a", 4000)
+	service := tc.submit(2, cluster.BestFit, "sleep", "1000")
+	tc.waitJob(service, "running", allRunning)
+
+	down := tc.leader()%3 + 1
+	missed := tc.members[down].node.Status().LastIndex
+	tc.stop(down)
+	for range 60 {
+		if _, err := tc.client.BarrierOnLeader(tc.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if base := tc.members[tc.leader()].node.Status().Base.Index; base <= missed {
+		t.Fatalf("the leader still has all entries after %d (base %d), so no snapshot is needed", missed, base)
+	}
+	for range 2 { // the second time, the node starts from the received snapshot
+		tc.start(down, nil)
+		if all, err := tc.client.Converged(tc.ctx); err != nil {
+			t.Fatalf("%v: %v", err, all)
+		}
+		if st := tc.members[down].node.Status(); st.Snapshot.Index <= missed {
+			t.Errorf("status = %+v, want a snapshot after %d", st, missed)
+		}
+		tc.stop(down)
+	}
+	tc.start(down, nil)
+	tc.waitJob(service, "running", allRunning)
 }
 
 func TestTasksMoveWhenAWorkerDies(t *testing.T) {

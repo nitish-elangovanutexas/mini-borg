@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -42,6 +43,46 @@ func (f *memFile) Truncate(n int64) error { f.data = f.data[:n]; return nil }
 func (f *memFile) Sync() error            { f.syncs++; return f.syncErr }
 func (f *memFile) Close() error           { return nil }
 
+// memDir is an in-memory Dir. It fails the test if a file gets the log's name
+// before its contents are durable.
+type memDir struct {
+	t         *testing.T
+	files     map[string]*memFile
+	syncs     int
+	renameErr error
+	syncErr   error
+}
+
+func (d *memDir) Open(name string) (File, error) {
+	f := d.files[name]
+	if f == nil {
+		return nil, fs.ErrNotExist
+	}
+	f.pos = 0
+	return f, nil
+}
+
+func (d *memDir) Create(name string) (File, error) {
+	d.files[name] = &memFile{}
+	return d.files[name], nil
+}
+
+func (d *memDir) Rename(from, to string) error {
+	if d.renameErr != nil {
+		return d.renameErr
+	}
+	if d.files[from].syncs == 0 {
+		d.t.Error("renamed a file that was not synced")
+	}
+	d.files[to] = d.files[from]
+	delete(d.files, from)
+	return nil
+}
+
+func (d *memDir) Sync() error { d.syncs++; return d.syncErr }
+
+func (d *memDir) log() *memFile { return d.files[fileName] }
+
 type save struct {
 	hs      *raft.HardState
 	entries []raft.Entry
@@ -77,28 +118,33 @@ var wantStates = []raft.PersistentState{
 // writeHistory returns the file contents and the offset at which each frame ends.
 func writeHistory(t *testing.T) (data []byte, ends []int) {
 	t.Helper()
-	f := &memFile{}
-	w, err := New(f)
+	d := &memDir{t: t, files: map[string]*memFile{}}
+	w, err := New(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ends = []int{0}
-	for i, s := range history {
+	if d.syncs == 0 {
+		t.Fatal("the name of the new log is not durable")
+	}
+	f := d.log()
+	ends = []int{len(f.data)}
+	for _, s := range history {
+		before := f.syncs
 		if err := w.Save(s.hs, s.entries); err != nil {
 			t.Fatal(err)
 		}
-		if f.syncs != i+1 {
-			t.Fatalf("%d syncs after %d saves", f.syncs, i+1)
+		if f.syncs != before+1 {
+			t.Fatalf("%d syncs for one save", f.syncs-before)
 		}
 		ends = append(ends, len(f.data))
 	}
 	return f.data, ends
 }
 
-func reopen(data []byte) (*WAL, *memFile, error) {
-	f := &memFile{data: bytes.Clone(data)}
-	w, err := New(f)
-	return w, f, err
+func reopen(t *testing.T, data []byte) (*WAL, *memDir, error) {
+	d := &memDir{t: t, files: map[string]*memFile{fileName: {data: bytes.Clone(data)}}}
+	w, err := New(d)
+	return w, d, err
 }
 
 func requireState(t *testing.T, got, want raft.PersistentState) {
@@ -113,24 +159,24 @@ func requireState(t *testing.T, got, want raft.PersistentState) {
 func TestRecoversFromTornWriteAtEveryByte(t *testing.T) {
 	data, ends := writeHistory(t)
 	complete := 0
-	for cut := 0; cut <= len(data); cut++ {
+	for cut := ends[0]; cut <= len(data); cut++ {
 		if complete+1 < len(ends) && cut >= ends[complete+1] {
 			complete++
 		}
-		w, f, err := reopen(data[:cut])
+		w, d, err := reopen(t, data[:cut])
 		if err != nil {
 			t.Fatalf("cut at %d: %v", cut, err)
 		}
 		requireState(t, w.State(), wantStates[complete])
-		if len(f.data) != ends[complete] {
-			t.Fatalf("cut at %d: file has %d bytes after recovery, want %d", cut, len(f.data), ends[complete])
+		if len(d.log().data) != ends[complete] {
+			t.Fatalf("cut at %d: file has %d bytes after recovery, want %d", cut, len(d.log().data), ends[complete])
 		}
 
 		hs := raft.HardState{Term: 9, Vote: 3}
 		if err := w.Save(&hs, nil); err != nil {
 			t.Fatal(err)
 		}
-		w, _, err = reopen(f.data)
+		w, _, err = reopen(t, d.log().data)
 		if err != nil {
 			t.Fatalf("cut at %d: reopen after append: %v", cut, err)
 		}
@@ -148,7 +194,7 @@ func TestDetectsDamageAtEveryByte(t *testing.T) {
 	for i := range data {
 		damaged := bytes.Clone(data)
 		damaged[i] ^= 0x10
-		w, _, err := reopen(damaged)
+		w, _, err := reopen(t, damaged)
 		if i < lastFrame {
 			if !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("damage at %d: err = %v, want ErrCorrupt", i, err)
@@ -165,7 +211,7 @@ func TestDetectsDamageAtEveryByte(t *testing.T) {
 // Some file systems extend a file before its data arrives, leaving zeros.
 func TestRecoversFromZeroFilledTail(t *testing.T) {
 	data, _ := writeHistory(t)
-	w, _, err := reopen(append(bytes.Clone(data), make([]byte, 4096)...))
+	w, _, err := reopen(t, append(bytes.Clone(data), make([]byte, 4096)...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,21 +221,99 @@ func TestRecoversFromZeroFilledTail(t *testing.T) {
 func TestMissingFrameIsCorruption(t *testing.T) {
 	data, ends := writeHistory(t)
 	spliced := append(bytes.Clone(data[:ends[1]]), data[ends[2]:]...)
-	if _, _, err := reopen(spliced); !errors.Is(err, ErrCorrupt) {
+	if _, _, err := reopen(t, spliced); !errors.Is(err, ErrCorrupt) {
 		t.Errorf("err = %v, want ErrCorrupt", err)
+	}
+}
+
+// A new or compacted log gets its name only after its first frame is durable. If
+// that frame is damaged, the node has lost what it promised and must not start.
+func TestDamagedFirstFrameIsCorruption(t *testing.T) {
+	d := &memDir{t: t, files: map[string]*memFile{}}
+	w, err := New(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SaveSnapshot(compacted); err != nil {
+		t.Fatal(err)
+	}
+	data := d.log().data
+	for i := range data {
+		damaged := bytes.Clone(data)
+		damaged[i] ^= 0x10
+		if _, _, err := reopen(t, damaged); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("damage at %d: err = %v, want ErrCorrupt", i, err)
+		}
+		if _, _, err := reopen(t, data[:i]); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("cut at %d: err = %v, want ErrCorrupt", i, err)
+		}
+	}
+}
+
+var compacted = raft.PersistentState{
+	HardState: raft.HardState{Term: 5, Vote: 2},
+	Snapshot:  raft.Snapshot{ID: raft.EntryID{Index: 7, Term: 4}, Data: []byte("state")},
+	Entries:   []raft.Entry{entry(8, 5, "h")},
+}
+
+func TestSnapshotReplacesLog(t *testing.T) {
+	data, _ := writeHistory(t)
+	w, d, err := reopen(t, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.files[tempName] = &memFile{data: []byte("left behind by a crash")}
+	if err := w.SaveSnapshot(compacted); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(nil, []raft.Entry{entry(9, 5, "i")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.files[tempName]; ok {
+		t.Error("the temporary file is still there")
+	}
+	w, _, err = reopen(t, d.log().data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compacted
+	want.Entries = []raft.Entry{entry(8, 5, "h"), entry(9, 5, "i")}
+	requireState(t, w.State(), want)
+}
+
+func TestFailedSnapshotIsSticky(t *testing.T) {
+	boom := errors.New("boom")
+	for name, breakIt := range map[string]func(*memDir){
+		"rename": func(d *memDir) { d.renameErr = boom },
+		"sync":   func(d *memDir) { d.syncErr = boom },
+	} {
+		w, d, err := reopen(t, appendFrame(nil, 0, &raft.HardState{Term: 1}, nil, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		breakIt(d)
+		if err := w.SaveSnapshot(compacted); !errors.Is(err, boom) {
+			t.Errorf("%s: err = %v, want boom", name, err)
+		}
+		d.renameErr, d.syncErr = nil, nil
+		if err := w.Save(&raft.HardState{Term: 9}, nil); !errors.Is(err, boom) {
+			t.Errorf("%s: Save succeeded after a failure (err = %v)", name, err)
+		}
 	}
 }
 
 func TestFailureIsSticky(t *testing.T) {
 	boom := errors.New("boom")
-	for name, f := range map[string]*memFile{
-		"write": {writeErr: boom},
-		"sync":  {syncErr: boom},
+	for name, breakIt := range map[string]func(*memFile){
+		"write": func(f *memFile) { f.writeErr = boom },
+		"sync":  func(f *memFile) { f.syncErr = boom },
 	} {
-		w, err := New(f)
+		w, d, err := reopen(t, appendFrame(nil, 0, &raft.HardState{}, nil, nil))
 		if err != nil {
 			t.Fatal(err)
 		}
+		f := d.log()
+		breakIt(f)
 		hs := raft.HardState{Term: 1}
 		if err := w.Save(&hs, nil); !errors.Is(err, boom) {
 			t.Errorf("%s: err = %v, want boom", name, err)
@@ -248,16 +372,17 @@ func TestOpenOnDisk(t *testing.T) {
 // FuzzNew checks that recovery never panics and that whatever it accepts is
 // stable: opening the repaired file again yields the same state.
 func FuzzNew(f *testing.F) {
-	frame := appendFrame(nil, 0, &raft.HardState{Term: 1, Vote: 2}, []raft.Entry{entry(1, 1, "x")})
+	frame := appendFrame(nil, 0, &raft.HardState{Term: 1, Vote: 2}, nil, []raft.Entry{entry(1, 1, "x")})
 	f.Add(frame)
-	f.Add(appendFrame(bytes.Clone(frame), 1, nil, []raft.Entry{entry(1, 2, "y")}))
+	f.Add(appendFrame(bytes.Clone(frame), 1, nil, nil, []raft.Entry{entry(1, 2, "y")}))
+	f.Add(appendFrame(bytes.Clone(frame), 1, nil, &compacted.Snapshot, compacted.Entries))
 	f.Add(frame[:len(frame)-1])
 	f.Fuzz(func(t *testing.T, data []byte) {
-		w, file, err := reopen(data)
+		w, d, err := reopen(t, data)
 		if err != nil {
 			return
 		}
-		again, _, err := reopen(file.data)
+		again, _, err := reopen(t, d.log().data)
 		if err != nil {
 			t.Fatalf("repaired file does not open: %v", err)
 		}

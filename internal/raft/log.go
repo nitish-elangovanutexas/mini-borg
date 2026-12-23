@@ -2,14 +2,15 @@ package raft
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 )
 
 // raftLog is the in-memory log plus the three watermarks that move over it.
 //
 // All positions are absolute Index values; only this file converts them to
-// slice offsets. A snapshot can therefore later discard a prefix by advancing
-// base, without touching election or replication code.
+// slice offsets. Compaction discards a prefix by advancing base, without touching
+// election or replication code.
 //
 // Invariants:
 //
@@ -114,6 +115,22 @@ func (l *raftLog) truncateFrom(i Index) {
 	// still reference the removed entries are not overwritten.
 	l.entries = l.entries[:n:n]
 	l.stable = min(l.stable, i-1)
+}
+
+// compactTo forgets the entries up to i, which must have been applied. The rest is
+// copied, because a slice of the old array would keep all of it in memory.
+func (l *raftLog) compactTo(i Index) {
+	if i > l.applied {
+		panic(fmt.Sprintf("raft: compacting up to %d, but only %d entries were applied", i, l.applied))
+	}
+	t, _ := l.term(i)
+	l.entries = slices.Clone(l.slice(i+1, l.lastIndex()))
+	l.base = EntryID{Index: i, Term: t}
+}
+
+// restart empties the log so that it continues after a snapshot.
+func (l *raftLog) restart(base EntryID) {
+	*l = raftLog{base: base, stable: base.Index, commit: base.Index, applied: base.Index}
 }
 
 // firstIndexOfTerm returns the first index holding term t. Terms never decrease

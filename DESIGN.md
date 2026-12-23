@@ -17,7 +17,7 @@ All RPCs use gRPC with Protocol Buffers.
 
 ## Raft
 
-Implemented from scratch following the Raft paper: leader election, log replication, persistence, then snapshots. No Raft libraries. The transport, clock and storage sit behind interfaces so tests can drop, delay and reorder messages deterministically.
+Implemented from scratch following the Raft paper: leader election, log replication, persistence and snapshots. No Raft libraries. The transport, clock and storage sit behind interfaces so tests can drop, delay and reorder messages deterministically.
 
 The implementation has three layers:
 
@@ -30,6 +30,12 @@ The implementation has three layers:
 The core sees time only as ticks. The simulator in `internal/sim` runs the core, the driver and the write-ahead log unchanged, and replaces only the network, the disk and the clock.
 
 Extensions to the basic algorithm: pre-vote, check-quorum, fast conflict backtracking, and a no-op entry at the start of each term.
+
+### Snapshots
+
+After every 10,000 applied entries (`mbnode -snapshot-every`) a node serialises its state machine and replaces its log file by a new one that holds the snapshot. The new file is written and synced under another name and then renamed, so a crash leaves either the old log or the new one. The latest tenth of the interval stays in memory, so that a follower that is slightly behind can be served from the log.
+
+A follower that needs entries the leader no longer has gets the whole snapshot in one message. It is sent again only after 20 unanswered heartbeats, because it can be large. The node does nothing else while it takes a snapshot, and one message must hold it (256 MiB at most). Both are acceptable because the state is small: finished jobs and idle sessions are evicted.
 
 ## Cluster state
 

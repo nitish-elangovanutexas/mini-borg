@@ -1,0 +1,14 @@
+Do not make the rename of a new log durable.
+
+--- a/internal/wal/wal.go
++++ b/internal/wal/wal.go
+@@ -221,9 +221,6 @@
+ 	if err := w.dir.Rename(tempName, fileName); err != nil {
+ 		return fail("rename", err)
+ 	}
+-	if err := w.dir.Sync(); err != nil {
+-		return fail("sync directory", err)
+-	}
+ 	w.file, w.nextSeq = f, 1
+ 	return nil
+ }

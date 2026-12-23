@@ -98,6 +98,9 @@ func (c *client) finish(op *operation, res node.Result) {
 	if c.pending != op {
 		return // already timed out
 	}
+	if errors.Is(res.Err, node.ErrUnknownOutcome) {
+		return // as if there were no answer
+	}
 	c.pending = nil
 	if res.Err != nil {
 		if !errors.Is(res.Err, raft.ErrNotLeader) && !errors.Is(res.Err, node.ErrSuperseded) {
