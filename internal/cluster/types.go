@@ -231,6 +231,9 @@ type Worker struct {
 
 	used  Resources // sum over tasks
 	tasks map[TaskID]struct{}
+	// changed is the version in which the worker's assignments last changed. After
+	// a snapshot was loaded it may be too high, which costs only a comparison.
+	changed uint64
 }
 
 // Free returns the resources that are not promised to a task.

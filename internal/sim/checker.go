@@ -108,6 +108,55 @@ func (c *checker) observe(st raft.Status, log []raft.Entry) error {
 	return nil
 }
 
+// logView is what decides over a node's votes: the entries after base.
+type logView struct {
+	node    raft.NodeID
+	base    raft.EntryID
+	entries []raft.Entry
+}
+
+func (l logView) last() raft.EntryID {
+	if n := len(l.entries); n > 0 {
+		return l.entries[n-1].ID()
+	}
+	return l.base
+}
+
+// contains reports whether the log has a committed entry. Everything up to base
+// was committed as well, so nothing else can have been in its place.
+func (l logView) contains(id raft.EntryID) bool {
+	if id.Index <= l.base.Index {
+		return true
+	}
+	i := int(id.Index - l.base.Index - 1)
+	return i < len(l.entries) && l.entries[i].ID() == id
+}
+
+// commitIsFinal checks that the latest committed entry cannot be lost: no node
+// without it has a log that a quorum would vote for.
+//
+// This follows from leader completeness, but does not wait for an election that goes
+// wrong. A commit that breaks the rule of Figure 8 is reported at once, although in
+// most runs nothing bad would come of it.
+func (c *checker) commitIsFinal(logs []logView) error {
+	newest := c.committed[len(c.committed)-1].id
+	for _, candidate := range logs {
+		if candidate.contains(newest) {
+			continue
+		}
+		votes, mine := 0, candidate.last()
+		for _, voter := range logs {
+			if last := voter.last(); mine.Term > last.Term || (mine.Term == last.Term && mine.Index >= last.Index) {
+				votes++
+			}
+		}
+		if votes > len(logs)/2 {
+			return fmt.Errorf("commit safety: entry %+v is committed, but node %d could win an election without it", newest, candidate.node)
+		}
+	}
+	return nil
+}
+
 // onApply checks a command that a node applied after everything up to before.
 func (c *checker) onApply(id raft.NodeID, before raft.Index, e raft.Entry, out any) error {
 	if e.Index <= before {

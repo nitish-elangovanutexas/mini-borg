@@ -55,6 +55,7 @@ func (g *workerService) Connect(stream grpc.BidiStreamingServer[clusterpb.Worker
 
 	var from cluster.WorkerReport // the latest report
 	var sent cluster.Assignments
+	var checked uint64 // AssignmentsChanged when sent was last compared
 	answer := false
 	// The ticker notices the loss of leadership when nothing else happens.
 	ticker := time.NewTicker(controller.StepInterval)
@@ -65,9 +66,18 @@ func (g *workerService) Connect(stream grpc.BidiStreamingServer[clusterpb.Worker
 		}
 		changed := g.s.machine.Changed() // before reading the state
 		if from.Worker != "" {
+			// Every command wakes every stream, but concerns few workers. Collecting
+			// the assignments each time would keep the state locked for most of the
+			// time in a large cluster.
 			var as cluster.Assignments
-			g.s.machine.Read(func(s *cluster.State) { as = s.Assignments(from.Worker, from.Incarnation) })
-			if answer || !sameWork(as, sent) {
+			look := false
+			g.s.machine.Read(func(s *cluster.State) {
+				at := s.AssignmentsChanged(from.Worker)
+				if look = answer || at != checked; look {
+					as, checked = s.Assignments(from.Worker, from.Incarnation), at
+				}
+			})
+			if look && (answer || !sameWork(as, sent)) {
 				if err := stream.Send(wire.FromAssignments(as)); err != nil {
 					return err
 				}

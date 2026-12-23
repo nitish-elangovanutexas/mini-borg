@@ -53,9 +53,12 @@ proto-check: proto ## Fail if the committed protobuf code is stale
 demo: ## Run 3 nodes, kill the leader, watch recovery
 	scripts/demo.sh 3
 
-.PHONY: failover
-failover: build ## Measure leader failover time
-	bin/failover
+.PHONY: bench
+bench: build ## Measure failover, task recovery and placement; leave the machine idle meanwhile
+	bin/bench failover
+	bin/bench failover -nodes 5
+	bin/bench recovery
+	bin/bench throughput
 
 .PHONY: check
 check: build lint race test-cgroups proto-check
