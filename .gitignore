@@ -1,0 +1,6 @@
+/bin/
+/.tools/
+/.demo/
+*.test
+*.out
+*.prof
