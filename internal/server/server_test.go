@@ -1,3 +1,5 @@
+//go:build linux
+
 package server
 
 import (
@@ -11,124 +13,270 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/nitish-elangovanutexas/mini-borg/internal/agent"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/client"
+	"github.com/nitish-elangovanutexas/mini-borg/internal/cluster"
+	"github.com/nitish-elangovanutexas/mini-borg/internal/executor"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/node"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/transport"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/wal"
+	"github.com/nitish-elangovanutexas/mini-borg/proto/clusterpb"
+	"github.com/nitish-elangovanutexas/mini-borg/proto/raftpb"
 )
+
+const testWorkerTimeout = 500 * time.Millisecond
 
 // member is a full node: WAL on disk, gRPC over loopback, real time.
 type member struct {
 	node    *node.Node
 	storage *wal.WAL
 	network *transport.Transport
-	server  *grpc.Server
+	server  *Server
 }
 
-func startMember(t *testing.T, id raft.NodeID, peers map[raft.NodeID]string, dir string, l net.Listener) *member {
+// testCluster runs every production component in this process.
+type testCluster struct {
+	t       *testing.T
+	ctx     context.Context
+	peers   map[raft.NodeID]string
+	dir     string
+	members map[raft.NodeID]*member
+	client  *client.Client
+}
+
+func newTestCluster(t *testing.T) *testCluster {
 	t.Helper()
-	if l == nil {
-		var err error
-		if l, err = net.Listen("tcp", peers[id]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	storage, err := wal.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	network, err := transport.New(id, peers)
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest := &Digest{}
-	n, err := node.Start(node.Config{
-		ID: id, Peers: slices.Collect(maps.Keys(peers)),
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}, storage, network, digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &member{node: n, storage: storage, network: network, server: New(n, digest)}
-	go func() { _ = m.server.Serve(l) }()
-	return m
-}
-
-func (m *member) stop(t *testing.T) {
-	t.Helper()
-	m.server.Stop()
-	m.node.Stop()
-	if err := m.network.Close(); err != nil {
-		t.Error(err)
-	}
-	if err := m.storage.Close(); err != nil {
-		t.Error(err)
-	}
-}
-
-// TestClusterSurvivesLeaderLoss exercises every production component together.
-func TestClusterSurvivesLeaderLoss(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	peers := map[raft.NodeID]string{}
+	t.Cleanup(cancel)
+	tc := &testCluster{t: t, ctx: ctx, peers: map[raft.NodeID]string{}, dir: t.TempDir(), members: map[raft.NodeID]*member{}}
 	listeners := map[raft.NodeID]net.Listener{}
 	for id := raft.NodeID(1); id <= 3; id++ {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		listeners[id], peers[id] = l, l.Addr().String()
+		listeners[id], tc.peers[id] = l, l.Addr().String()
 	}
-	base := t.TempDir()
-	dir := func(id raft.NodeID) string { return fmt.Sprintf("%s/node%d", base, id) }
-	members := map[raft.NodeID]*member{}
-	for id := range peers {
-		members[id] = startMember(t, id, peers, dir(id), listeners[id])
+	for id, l := range listeners {
+		tc.start(id, l)
 	}
 	t.Cleanup(func() {
-		for _, m := range members {
-			m.stop(t)
+		for id := range tc.members {
+			tc.stop(id)
 		}
 	})
-	c, err := client.New(peers)
+	c, err := client.New(tc.peers)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	t.Cleanup(func() { _ = c.Close() })
+	tc.client = c
+	return tc
+}
 
-	propose := func(command string) {
-		t.Helper()
-		if _, err := c.Propose(ctx, []byte(command)); err != nil {
-			t.Fatalf("propose %q: %v", command, err)
+func (tc *testCluster) start(id raft.NodeID, l net.Listener) {
+	t := tc.t
+	t.Helper()
+	if l == nil {
+		var err error
+		if l, err = net.Listen("tcp", tc.peers[id]); err != nil {
+			t.Fatal(err)
 		}
 	}
-	propose("before")
-	leader, err := c.Leader(ctx)
+	storage, err := wal.Open(fmt.Sprintf("%s/node%d", tc.dir, id))
 	if err != nil {
 		t.Fatal(err)
 	}
+	network, err := transport.New(id, tc.peers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machine := cluster.NewMachine()
+	n, err := node.Start(node.Config{ID: id, Peers: slices.Collect(maps.Keys(tc.peers)), Logger: discard()}, storage, network, machine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &member{node: n, storage: storage, network: network, server: New(n, machine, testWorkerTimeout)}
+	go func() { _ = m.server.Serve(l) }()
+	tc.members[id] = m
+}
+
+func (tc *testCluster) stop(id raft.NodeID) {
+	tc.t.Helper()
+	m := tc.members[id]
+	delete(tc.members, id)
+	m.server.Stop()
+	m.node.Stop()
+	if err := m.network.Close(); err != nil {
+		tc.t.Error(err)
+	}
+	if err := m.storage.Close(); err != nil {
+		tc.t.Error(err)
+	}
+}
+
+func (tc *testCluster) leader() raft.NodeID {
+	tc.t.Helper()
+	id, err := tc.client.Leader(tc.ctx)
+	if err != nil {
+		tc.t.Fatal(err)
+	}
+	return id
+}
+
+func discard() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// startWorker runs an agent with real processes. The returned function stops it
+// gracefully; it runs at the end of the test in any case.
+func (tc *testCluster) startWorker(name string, cpu int64) (stop func()) {
+	t := tc.t
+	t.Helper()
+	exec, err := executor.New(executor.Config{Dir: t.TempDir(), Grace: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(tc.ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		agent.Run(ctx, agent.Config{
+			Worker:    cluster.Registration{Worker: name, Capacity: cluster.Resources{CPUMilli: cpu, MemoryBytes: 1 << 30}},
+			Heartbeat: 100 * time.Millisecond, Logger: discard(),
+		}, tc.client, exec, exec.Ended())
+		_ = exec.Close()
+	}()
+	stop = func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+func (tc *testCluster) submit(replicas int, strategy cluster.Strategy, command ...string) cluster.JobID {
+	tc.t.Helper()
+	session, err := tc.client.OpenSession(tc.ctx)
+	if err != nil {
+		tc.t.Fatal(err)
+	}
+	id, err := session.Submit(tc.ctx, cluster.JobSpec{
+		Name: "job", Command: command, Replicas: replicas, Strategy: strategy,
+		Resources: cluster.Resources{CPUMilli: 1000, MemoryBytes: 1 << 20},
+	})
+	if err != nil {
+		tc.t.Fatal(err)
+	}
+	return id
+}
+
+// waitJob polls until the job satisfies a condition.
+func (tc *testCluster) waitJob(id cluster.JobID, what string, ok func(*clusterpb.Job) bool) *clusterpb.Job {
+	tc.t.Helper()
+	var last *clusterpb.Job
+	for {
+		job, err := tc.client.Job(tc.ctx, id)
+		if err != nil {
+			tc.t.Fatalf("waiting until job %d is %s: %v; last seen: %v", id, what, err, last)
+		}
+		if ok(job) {
+			return job
+		}
+		last = job
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func allRunning(j *clusterpb.Job) bool {
+	return !slices.ContainsFunc(j.Tasks, func(t *clusterpb.Task) bool { return t.State != string(cluster.Running) })
+}
+
+func hasSummary(want string) func(*clusterpb.Job) bool {
+	return func(j *clusterpb.Job) bool { return j.Summary == want }
+}
+
+func TestClusterSurvivesLeaderLoss(t *testing.T) {
+	t.Parallel()
+	tc := newTestCluster(t)
+	tc.startWorker("a", 4000)
+	service := tc.submit(2, cluster.BestFit, "sleep", "1000")
+	before := tc.waitJob(service, "running", allRunning)
+
+	leader := tc.leader()
 	follower := leader%3 + 1
-	if _, err := c.ProposeTo(ctx, follower, []byte("x")); status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("propose to a follower: %v, want FailedPrecondition", err)
+	if _, err := tc.client.Barrier(tc.ctx, follower); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("barrier on a follower: %v, want FailedPrecondition", err)
+	}
+	tc.stop(leader)
+	short := tc.submit(1, cluster.BestFit, "true")
+	tc.waitJob(short, "succeeded", hasSummary("succeeded"))
+
+	// The running tasks were neither lost nor started again.
+	after := tc.waitJob(service, "running", allRunning)
+	for i := range after.Tasks {
+		if after.Tasks[i].Epoch != before.Tasks[i].Epoch || after.Tasks[i].Lost != 0 {
+			t.Errorf("task %d changed from %v to %v during the leader change", i, before.Tasks[i], after.Tasks[i])
+		}
 	}
 
-	members[leader].stop(t)
-	delete(members, leader)
-	propose("while the old leader is down")
-
-	members[leader] = startMember(t, leader, peers, dir(leader), nil)
-	propose("after it returned")
-	all, err := c.Converged(ctx)
+	tc.start(leader, nil)
+	var all []*raftpb.StatusResponse
+	all, err := tc.client.Converged(tc.ctx)
 	if err != nil {
 		t.Fatalf("%v: %v", err, all)
 	}
-	if got := all[0].Commands; got != 3 {
-		t.Errorf("replicas applied %d commands, want 3", got)
+}
+
+func TestTasksMoveWhenAWorkerDies(t *testing.T) {
+	t.Parallel()
+	tc := newTestCluster(t)
+	stopA := tc.startWorker("a", 4000)
+	job := tc.submit(2, cluster.BestFit, "sleep", "1000")
+	tc.waitJob(job, "running", allRunning)
+	tc.startWorker("b", 4000)
+	stopA()
+	after := tc.waitJob(job, "running on b", func(j *clusterpb.Job) bool {
+		return allRunning(j) && j.Tasks[0].Worker == "b" && j.Tasks[1].Worker == "b"
+	})
+	for i, task := range after.Tasks {
+		if task.Lost != 1 || task.Epoch != 2 {
+			t.Errorf("task %d = %v, want it lost once and in epoch 2", i, task)
+		}
+	}
+}
+
+func TestJobLifecycle(t *testing.T) {
+	t.Parallel()
+	tc := newTestCluster(t)
+	tc.startWorker("a", 1000) // room for one task at a time
+	service := tc.submit(1, cluster.BestFit, "sleep", "1000")
+	tc.waitJob(service, "running", allRunning)
+	waiting := tc.submit(1, cluster.BestFit, "sh", "-c", "exit 3")
+	if j := tc.waitJob(waiting, "known", func(*clusterpb.Job) bool { return true }); j.Summary != "pending" {
+		t.Errorf("job without room is %s, want pending", j.Summary)
+	}
+
+	session, err := tc.client.OpenSession(tc.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Stop(tc.ctx, service); err != nil {
+		t.Fatal(err)
+	}
+	tc.waitJob(service, "stopped", hasSummary("stopped"))
+	j := tc.waitJob(waiting, "failed", hasSummary("failed"))
+	if exit := j.Tasks[0].LastExit; exit.GetCode() != 3 {
+		t.Errorf("exit = %v, want code 3", exit)
+	}
+
+	if err := session.Stop(tc.ctx, 999); status.Code(err) != codes.NotFound {
+		t.Errorf("stop of an unknown job: %v, want NotFound", err)
+	}
+	if _, err := session.Submit(tc.ctx, cluster.JobSpec{Name: "bad"}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("invalid job: %v, want InvalidArgument", err)
+	}
+	workers, err := tc.client.Workers(tc.ctx)
+	if err != nil || len(workers) != 1 || workers[0].Free.CpuMilli != 1000 {
+		t.Errorf("workers = %v, %v; want one with all resources free", workers, err)
 	}
 }

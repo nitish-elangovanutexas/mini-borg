@@ -1,4 +1,6 @@
-// Package client talks to a cluster's control API. The tools in cmd use it.
+// Package client talks to a cluster's control plane. It finds the leader and
+// repeats requests across leader changes. The tools in cmd and the worker agent
+// use it.
 package client
 
 import (
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -23,7 +26,12 @@ import (
 	"github.com/nitish-elangovanutexas/mini-borg/proto/raftpb"
 )
 
-const pollInterval = 10 * time.Millisecond
+const (
+	pollInterval = 10 * time.Millisecond
+	// attemptTimeout bounds one attempt of a request, so that a leader that hangs
+	// or was cut off does not use up the caller's whole time.
+	attemptTimeout = 2 * time.Second
+)
 
 // ParsePeers parses "1=host:port,2=host:port".
 func ParsePeers(s string) (map[raft.NodeID]string, error) {
@@ -46,6 +54,8 @@ func ParsePeers(s string) (map[raft.NodeID]string, error) {
 type Client struct {
 	ids   []raft.NodeID
 	conns map[raft.NodeID]*grpc.ClientConn
+	// leader is the node that last answered as leader, or 0.
+	leader atomic.Uint64
 }
 
 // New creates a client. Connections are opened on first use.
@@ -125,30 +135,50 @@ func (c *Client) Leader(ctx context.Context) (raft.NodeID, error) {
 	}
 }
 
-// ProposeTo sends a command to one node, without retrying.
-func (c *Client) ProposeTo(ctx context.Context, id raft.NodeID, command []byte) (raft.EntryID, error) {
-	res, err := raftpb.NewControlClient(c.conns[id]).Propose(ctx, &raftpb.ProposeRequest{Command: command})
+// Barrier makes one node commit an empty command, without retrying.
+func (c *Client) Barrier(ctx context.Context, id raft.NodeID) (raft.EntryID, error) {
+	res, err := raftpb.NewControlClient(c.conns[id]).Barrier(ctx, &raftpb.BarrierRequest{})
 	if err != nil {
 		return raft.EntryID{}, err
 	}
 	return raft.EntryID{Index: raft.Index(res.Id.GetIndex()), Term: raft.Term(res.Id.GetTerm())}, nil
 }
 
-// Propose finds the leader and replicates a command. It retries only when the
-// command certainly had no effect. After any other error the command may or may
-// not have been applied, and repeating it could apply it twice.
-func (c *Client) Propose(ctx context.Context, command []byte) (raft.EntryID, error) {
+// BarrierOnLeader waits until the cluster can commit.
+func (c *Client) BarrierOnLeader(ctx context.Context) (raft.EntryID, error) {
+	var id raft.EntryID
+	err := c.onLeader(ctx, func(ctx context.Context, leader raft.NodeID) (err error) {
+		id, err = c.Barrier(ctx, leader)
+		return err
+	})
+	return id, err
+}
+
+// onLeader calls f with the leader until it succeeds or fails for good. f may run
+// several times, even if an earlier attempt took effect, so it must be
+// idempotent.
+func (c *Client) onLeader(ctx context.Context, f func(context.Context, raft.NodeID) error) error {
 	for {
-		leader, err := c.Leader(ctx)
-		if err != nil {
-			return raft.EntryID{}, err
+		leader := raft.NodeID(c.leader.Load())
+		if leader == raft.None {
+			var err error
+			if leader, err = c.Leader(ctx); err != nil {
+				return err
+			}
 		}
-		id, err := c.ProposeTo(ctx, leader, command)
-		if code := status.Code(err); code != codes.FailedPrecondition && code != codes.Aborted {
-			return id, err
+		attempt, cancel := context.WithTimeout(ctx, attemptTimeout)
+		err := f(attempt, leader)
+		cancel()
+		switch status.Code(err) {
+		case codes.OK:
+			c.leader.Store(uint64(leader))
+			return nil
+		case codes.InvalidArgument, codes.NotFound, codes.DataLoss, codes.Unimplemented:
+			return err
 		}
-		if err := sleep(ctx); err != nil {
-			return raft.EntryID{}, err
+		c.leader.Store(uint64(raft.None))
+		if sleep(ctx) != nil {
+			return fmt.Errorf("gave up: %w", err)
 		}
 	}
 }

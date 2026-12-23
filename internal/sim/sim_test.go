@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -35,6 +36,8 @@ func TestSweepCluster(t *testing.T) { sweep(t, "cluster") }
 // sweep runs many seeds. A failing seed is run again with tracing, which also
 // confirms that it reproduces.
 func sweep(t *testing.T, load string) {
+	// Runs are short and allocate a lot, so collecting less often pays off.
+	defer debug.SetGCPercent(debug.SetGCPercent(400))
 	begin := time.Now()
 	var (
 		next     atomic.Uint64

@@ -84,6 +84,7 @@ func (sw *simWorker) contact() {
 					if alive() {
 						sw.silence = 0
 						sw.agent.Registered(id)
+						sw.l.unsure = true
 					}
 					return alive()
 				})
@@ -114,6 +115,7 @@ func (sw *simWorker) contact() {
 					sw.silence = 0
 				}
 				sw.agent.Handle(as)
+				sw.l.unsure = sw.l.unsure || as.Fenced
 			}
 			return alive()
 		})

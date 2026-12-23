@@ -38,6 +38,10 @@ type clusterWorkload struct {
 	processes map[agent.Key]*process   // every process ever started
 	submitted map[string]cluster.JobID // every job ever applied, by its unique name
 	answered  []cluster.JobID          // by order of the answers to users
+
+	// isSettled caches settled, which is asked after every event. Whatever could
+	// change the answer sets unsure.
+	isSettled, unsure bool
 }
 
 type assignment struct {
@@ -53,6 +57,7 @@ func newClusterWorkload(w *World) workload {
 		assigned:     map[agent.Key]assignment{},
 		processes:    map[agent.Key]*process{},
 		submitted:    map[string]cluster.JobID{},
+		unsure:       true,
 	}
 }
 
@@ -87,6 +92,7 @@ func (l *clusterWorkload) recoveryLimit() int64 { return 120 * second }
 // stopFaults repairs everything, except that one machine may stay dead for good.
 // Its tasks must then move elsewhere without its help.
 func (l *clusterWorkload) stopFaults() {
+	l.unsure = true
 	if l.workerFaults && l.w.rng.IntN(2) == 0 {
 		sw := l.workers[l.w.rng.IntN(len(l.workers))]
 		sw.gone = true
@@ -159,6 +165,7 @@ func (l *clusterWorkload) onCommit(e raft.Entry) {
 		return
 	}
 	l.truth.Apply(e)
+	l.unsure = true
 	l.truth.Read(func(s *cluster.State) {
 		if err := l.checkState(s); err != nil {
 			l.w.fail(fmt.Errorf("after command %d %s: %w", e.Index, e.Data, err))
@@ -210,6 +217,13 @@ func (l *clusterWorkload) checkState(s *cluster.State) error {
 // ended, is a service that runs, or cannot fit even though no job that will end
 // holds any resources.
 func (l *clusterWorkload) settled() bool {
+	if l.unsure {
+		l.isSettled, l.unsure = l.checkSettled(), false
+	}
+	return l.isSettled
+}
+
+func (l *clusterWorkload) checkSettled() bool {
 	for _, u := range l.users {
 		if u.pending != nil {
 			return false
@@ -404,6 +418,7 @@ func (u *user) finish(r *request, res node.Result) {
 		w.stats.OpsRejected++
 		return // the next attempt is already scheduled
 	}
+	u.l.unsure = true
 	out := res.Value.(cluster.Result)
 	if out.Err != "" {
 		w.fail(fmt.Errorf("user %d: %s failed: %w", u.id, r.command.Encode(), out.Err))
