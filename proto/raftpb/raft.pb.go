@@ -77,6 +77,7 @@ const (
 	MessageType_MESSAGE_TYPE_VOTE_RESPONSE     MessageType = 4
 	MessageType_MESSAGE_TYPE_APPEND            MessageType = 5
 	MessageType_MESSAGE_TYPE_APPEND_RESPONSE   MessageType = 6
+	MessageType_MESSAGE_TYPE_SNAPSHOT          MessageType = 7
 )
 
 // Enum value maps for MessageType.
@@ -89,6 +90,7 @@ var (
 		4: "MESSAGE_TYPE_VOTE_RESPONSE",
 		5: "MESSAGE_TYPE_APPEND",
 		6: "MESSAGE_TYPE_APPEND_RESPONSE",
+		7: "MESSAGE_TYPE_SNAPSHOT",
 	}
 	MessageType_value = map[string]int32{
 		"MESSAGE_TYPE_UNSPECIFIED":       0,
@@ -98,6 +100,7 @@ var (
 		"MESSAGE_TYPE_VOTE_RESPONSE":     4,
 		"MESSAGE_TYPE_APPEND":            5,
 		"MESSAGE_TYPE_APPEND_RESPONSE":   6,
+		"MESSAGE_TYPE_SNAPSHOT":          7,
 	}
 )
 
@@ -298,6 +301,7 @@ type Message struct {
 	Reject        bool                   `protobuf:"varint,8,opt,name=reject,proto3" json:"reject,omitempty"`
 	Match         uint64                 `protobuf:"varint,9,opt,name=match,proto3" json:"match,omitempty"`
 	Conflict      *EntryID               `protobuf:"bytes,10,opt,name=conflict,proto3" json:"conflict,omitempty"`
+	Snapshot      *Snapshot              `protobuf:"bytes,11,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -402,6 +406,65 @@ func (x *Message) GetConflict() *EntryID {
 	return nil
 }
 
+func (x *Message) GetSnapshot() *Snapshot {
+	if x != nil {
+		return x.Snapshot
+	}
+	return nil
+}
+
+type Snapshot struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            *EntryID               `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"` // the last entry covered
+	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Snapshot) Reset() {
+	*x = Snapshot{}
+	mi := &file_proto_raftpb_raft_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Snapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Snapshot) ProtoMessage() {}
+
+func (x *Snapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raftpb_raft_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
+func (*Snapshot) Descriptor() ([]byte, []int) {
+	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *Snapshot) GetId() *EntryID {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *Snapshot) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
 type BarrierRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -410,7 +473,7 @@ type BarrierRequest struct {
 
 func (x *BarrierRequest) Reset() {
 	*x = BarrierRequest{}
-	mi := &file_proto_raftpb_raft_proto_msgTypes[4]
+	mi := &file_proto_raftpb_raft_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -422,7 +485,7 @@ func (x *BarrierRequest) String() string {
 func (*BarrierRequest) ProtoMessage() {}
 
 func (x *BarrierRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raftpb_raft_proto_msgTypes[4]
+	mi := &file_proto_raftpb_raft_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -435,7 +498,7 @@ func (x *BarrierRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BarrierRequest.ProtoReflect.Descriptor instead.
 func (*BarrierRequest) Descriptor() ([]byte, []int) {
-	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{4}
+	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{5}
 }
 
 type BarrierResponse struct {
@@ -447,7 +510,7 @@ type BarrierResponse struct {
 
 func (x *BarrierResponse) Reset() {
 	*x = BarrierResponse{}
-	mi := &file_proto_raftpb_raft_proto_msgTypes[5]
+	mi := &file_proto_raftpb_raft_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -459,7 +522,7 @@ func (x *BarrierResponse) String() string {
 func (*BarrierResponse) ProtoMessage() {}
 
 func (x *BarrierResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raftpb_raft_proto_msgTypes[5]
+	mi := &file_proto_raftpb_raft_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -472,7 +535,7 @@ func (x *BarrierResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BarrierResponse.ProtoReflect.Descriptor instead.
 func (*BarrierResponse) Descriptor() ([]byte, []int) {
-	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{5}
+	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *BarrierResponse) GetId() *EntryID {
@@ -490,7 +553,7 @@ type StatusRequest struct {
 
 func (x *StatusRequest) Reset() {
 	*x = StatusRequest{}
-	mi := &file_proto_raftpb_raft_proto_msgTypes[6]
+	mi := &file_proto_raftpb_raft_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -502,7 +565,7 @@ func (x *StatusRequest) String() string {
 func (*StatusRequest) ProtoMessage() {}
 
 func (x *StatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raftpb_raft_proto_msgTypes[6]
+	mi := &file_proto_raftpb_raft_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -515,7 +578,7 @@ func (x *StatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusRequest.ProtoReflect.Descriptor instead.
 func (*StatusRequest) Descriptor() ([]byte, []int) {
-	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{6}
+	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{7}
 }
 
 type StatusResponse struct {
@@ -531,13 +594,14 @@ type StatusResponse struct {
 	// Nodes that applied the same commands in the same order have equal digests.
 	Commands      uint64 `protobuf:"varint,8,opt,name=commands,proto3" json:"commands,omitempty"`
 	Digest        string `protobuf:"bytes,9,opt,name=digest,proto3" json:"digest,omitempty"`
+	Snapshot      uint64 `protobuf:"varint,10,opt,name=snapshot,proto3" json:"snapshot,omitempty"` // index of the last entry that the node's snapshot covers
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StatusResponse) Reset() {
 	*x = StatusResponse{}
-	mi := &file_proto_raftpb_raft_proto_msgTypes[7]
+	mi := &file_proto_raftpb_raft_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -549,7 +613,7 @@ func (x *StatusResponse) String() string {
 func (*StatusResponse) ProtoMessage() {}
 
 func (x *StatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_raftpb_raft_proto_msgTypes[7]
+	mi := &file_proto_raftpb_raft_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -562,7 +626,7 @@ func (x *StatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusResponse.ProtoReflect.Descriptor instead.
 func (*StatusResponse) Descriptor() ([]byte, []int) {
-	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{7}
+	return file_proto_raftpb_raft_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *StatusResponse) GetId() uint64 {
@@ -628,6 +692,13 @@ func (x *StatusResponse) GetDigest() string {
 	return ""
 }
 
+func (x *StatusResponse) GetSnapshot() uint64 {
+	if x != nil {
+		return x.Snapshot
+	}
+	return 0
+}
+
 var File_proto_raftpb_raft_proto protoreflect.FileDescriptor
 
 const file_proto_raftpb_raft_proto_rawDesc = "" +
@@ -641,7 +712,7 @@ const file_proto_raftpb_raft_proto_rawDesc = "" +
 	"\x04data\x18\x04 \x01(\fR\x04data\"3\n" +
 	"\aEntryID\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
-	"\x04term\x18\x02 \x01(\x04R\x04term\"\xd3\x02\n" +
+	"\x04term\x18\x02 \x01(\x04R\x04term\"\x8b\x03\n" +
 	"\aMessage\x121\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1d.miniborg.raft.v1.MessageTypeR\x04type\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -653,11 +724,15 @@ const file_proto_raftpb_raft_proto_rawDesc = "" +
 	"\x06reject\x18\b \x01(\bR\x06reject\x12\x14\n" +
 	"\x05match\x18\t \x01(\x04R\x05match\x125\n" +
 	"\bconflict\x18\n" +
-	" \x01(\v2\x19.miniborg.raft.v1.EntryIDR\bconflict\"\x10\n" +
+	" \x01(\v2\x19.miniborg.raft.v1.EntryIDR\bconflict\x126\n" +
+	"\bsnapshot\x18\v \x01(\v2\x1a.miniborg.raft.v1.SnapshotR\bsnapshot\"I\n" +
+	"\bSnapshot\x12)\n" +
+	"\x02id\x18\x01 \x01(\v2\x19.miniborg.raft.v1.EntryIDR\x02id\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"\x10\n" +
 	"\x0eBarrierRequest\"<\n" +
 	"\x0fBarrierResponse\x12)\n" +
 	"\x02id\x18\x01 \x01(\v2\x19.miniborg.raft.v1.EntryIDR\x02id\"\x0f\n" +
-	"\rStatusRequest\"\xe5\x01\n" +
+	"\rStatusRequest\"\x81\x02\n" +
 	"\x0eStatusResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
@@ -668,10 +743,12 @@ const file_proto_raftpb_raft_proto_rawDesc = "" +
 	"\x06commit\x18\x06 \x01(\x04R\x06commit\x12\x18\n" +
 	"\aapplied\x18\a \x01(\x04R\aapplied\x12\x1a\n" +
 	"\bcommands\x18\b \x01(\x04R\bcommands\x12\x16\n" +
-	"\x06digest\x18\t \x01(\tR\x06digest*8\n" +
+	"\x06digest\x18\t \x01(\tR\x06digest\x12\x1a\n" +
+	"\bsnapshot\x18\n" +
+	" \x01(\x04R\bsnapshot*8\n" +
 	"\tEntryType\x12\x16\n" +
 	"\x12ENTRY_TYPE_COMMAND\x10\x00\x12\x13\n" +
-	"\x0fENTRY_TYPE_NOOP\x10\x01*\xdc\x01\n" +
+	"\x0fENTRY_TYPE_NOOP\x10\x01*\xf7\x01\n" +
 	"\vMessageType\x12\x1c\n" +
 	"\x18MESSAGE_TYPE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15MESSAGE_TYPE_PRE_VOTE\x10\x01\x12\"\n" +
@@ -679,7 +756,8 @@ const file_proto_raftpb_raft_proto_rawDesc = "" +
 	"\x11MESSAGE_TYPE_VOTE\x10\x03\x12\x1e\n" +
 	"\x1aMESSAGE_TYPE_VOTE_RESPONSE\x10\x04\x12\x17\n" +
 	"\x13MESSAGE_TYPE_APPEND\x10\x05\x12 \n" +
-	"\x1cMESSAGE_TYPE_APPEND_RESPONSE\x10\x062W\n" +
+	"\x1cMESSAGE_TYPE_APPEND_RESPONSE\x10\x06\x12\x19\n" +
+	"\x15MESSAGE_TYPE_SNAPSHOT\x10\a2W\n" +
 	"\rRaftTransport\x12F\n" +
 	"\x06Stream\x12\x19.miniborg.raft.v1.Message\x1a\x1f.miniborg.raft.v1.StreamSummary(\x012\xa6\x01\n" +
 	"\aControl\x12N\n" +
@@ -699,7 +777,7 @@ func file_proto_raftpb_raft_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_raftpb_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_raftpb_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_proto_raftpb_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_proto_raftpb_raft_proto_goTypes = []any{
 	(EntryType)(0),          // 0: miniborg.raft.v1.EntryType
 	(MessageType)(0),        // 1: miniborg.raft.v1.MessageType
@@ -707,29 +785,32 @@ var file_proto_raftpb_raft_proto_goTypes = []any{
 	(*Entry)(nil),           // 3: miniborg.raft.v1.Entry
 	(*EntryID)(nil),         // 4: miniborg.raft.v1.EntryID
 	(*Message)(nil),         // 5: miniborg.raft.v1.Message
-	(*BarrierRequest)(nil),  // 6: miniborg.raft.v1.BarrierRequest
-	(*BarrierResponse)(nil), // 7: miniborg.raft.v1.BarrierResponse
-	(*StatusRequest)(nil),   // 8: miniborg.raft.v1.StatusRequest
-	(*StatusResponse)(nil),  // 9: miniborg.raft.v1.StatusResponse
+	(*Snapshot)(nil),        // 6: miniborg.raft.v1.Snapshot
+	(*BarrierRequest)(nil),  // 7: miniborg.raft.v1.BarrierRequest
+	(*BarrierResponse)(nil), // 8: miniborg.raft.v1.BarrierResponse
+	(*StatusRequest)(nil),   // 9: miniborg.raft.v1.StatusRequest
+	(*StatusResponse)(nil),  // 10: miniborg.raft.v1.StatusResponse
 }
 var file_proto_raftpb_raft_proto_depIdxs = []int32{
-	0, // 0: miniborg.raft.v1.Entry.type:type_name -> miniborg.raft.v1.EntryType
-	1, // 1: miniborg.raft.v1.Message.type:type_name -> miniborg.raft.v1.MessageType
-	4, // 2: miniborg.raft.v1.Message.prev:type_name -> miniborg.raft.v1.EntryID
-	3, // 3: miniborg.raft.v1.Message.entries:type_name -> miniborg.raft.v1.Entry
-	4, // 4: miniborg.raft.v1.Message.conflict:type_name -> miniborg.raft.v1.EntryID
-	4, // 5: miniborg.raft.v1.BarrierResponse.id:type_name -> miniborg.raft.v1.EntryID
-	5, // 6: miniborg.raft.v1.RaftTransport.Stream:input_type -> miniborg.raft.v1.Message
-	6, // 7: miniborg.raft.v1.Control.Barrier:input_type -> miniborg.raft.v1.BarrierRequest
-	8, // 8: miniborg.raft.v1.Control.Status:input_type -> miniborg.raft.v1.StatusRequest
-	2, // 9: miniborg.raft.v1.RaftTransport.Stream:output_type -> miniborg.raft.v1.StreamSummary
-	7, // 10: miniborg.raft.v1.Control.Barrier:output_type -> miniborg.raft.v1.BarrierResponse
-	9, // 11: miniborg.raft.v1.Control.Status:output_type -> miniborg.raft.v1.StatusResponse
-	9, // [9:12] is the sub-list for method output_type
-	6, // [6:9] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	0,  // 0: miniborg.raft.v1.Entry.type:type_name -> miniborg.raft.v1.EntryType
+	1,  // 1: miniborg.raft.v1.Message.type:type_name -> miniborg.raft.v1.MessageType
+	4,  // 2: miniborg.raft.v1.Message.prev:type_name -> miniborg.raft.v1.EntryID
+	3,  // 3: miniborg.raft.v1.Message.entries:type_name -> miniborg.raft.v1.Entry
+	4,  // 4: miniborg.raft.v1.Message.conflict:type_name -> miniborg.raft.v1.EntryID
+	6,  // 5: miniborg.raft.v1.Message.snapshot:type_name -> miniborg.raft.v1.Snapshot
+	4,  // 6: miniborg.raft.v1.Snapshot.id:type_name -> miniborg.raft.v1.EntryID
+	4,  // 7: miniborg.raft.v1.BarrierResponse.id:type_name -> miniborg.raft.v1.EntryID
+	5,  // 8: miniborg.raft.v1.RaftTransport.Stream:input_type -> miniborg.raft.v1.Message
+	7,  // 9: miniborg.raft.v1.Control.Barrier:input_type -> miniborg.raft.v1.BarrierRequest
+	9,  // 10: miniborg.raft.v1.Control.Status:input_type -> miniborg.raft.v1.StatusRequest
+	2,  // 11: miniborg.raft.v1.RaftTransport.Stream:output_type -> miniborg.raft.v1.StreamSummary
+	8,  // 12: miniborg.raft.v1.Control.Barrier:output_type -> miniborg.raft.v1.BarrierResponse
+	10, // 13: miniborg.raft.v1.Control.Status:output_type -> miniborg.raft.v1.StatusResponse
+	11, // [11:14] is the sub-list for method output_type
+	8,  // [8:11] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_proto_raftpb_raft_proto_init() }
@@ -743,7 +824,7 @@ func file_proto_raftpb_raft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_raftpb_raft_proto_rawDesc), len(file_proto_raftpb_raft_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

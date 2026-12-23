@@ -59,7 +59,7 @@ func (c *cluster) restart(id NodeID) {
 		HeartbeatTicks:       testHeartbeatTicks,
 		MaxEntriesPerMessage: c.maxEntries,
 		Rand:                 rand.New(rand.NewPCG(uint64(id), 0)),
-	}, PersistentState{HardState: disk.HardState, Base: disk.Base, Entries: slices.Clone(disk.Entries)})
+	}, PersistentState{HardState: disk.HardState, Snapshot: disk.Snapshot, Entries: slices.Clone(disk.Entries)})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -81,8 +81,12 @@ func (c *cluster) flush(id NodeID) {
 		if rd.HardState != nil {
 			disk.HardState = *rd.HardState
 		}
+		if rd.Snapshot != nil {
+			disk.Snapshot, disk.Entries = *rd.Snapshot, nil
+			c.applied[id] = append(c.applied[id], Entry{Data: rd.Snapshot.Data})
+		}
 		if len(rd.Entries) > 0 {
-			keep := rd.Entries[0].Index - disk.Base.Index - 1
+			keep := rd.Entries[0].Index - disk.Snapshot.ID.Index - 1
 			disk.Entries = append(slices.Clone(disk.Entries[:keep]), rd.Entries...)
 		}
 		c.queue = append(c.queue, rd.Messages...)

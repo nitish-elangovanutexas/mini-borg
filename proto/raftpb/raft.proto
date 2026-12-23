@@ -47,6 +47,7 @@ enum MessageType {
   MESSAGE_TYPE_VOTE_RESPONSE = 4;
   MESSAGE_TYPE_APPEND = 5;
   MESSAGE_TYPE_APPEND_RESPONSE = 6;
+  MESSAGE_TYPE_SNAPSHOT = 7;
 }
 
 // Message mirrors raft.Message; see internal/raft/types.go for the meaning of
@@ -62,6 +63,12 @@ message Message {
   bool reject = 8;
   uint64 match = 9;
   EntryID conflict = 10;
+  Snapshot snapshot = 11;
+}
+
+message Snapshot {
+  EntryID id = 1; // the last entry covered
+  bytes data = 2;
 }
 
 message BarrierRequest {}
@@ -84,4 +91,5 @@ message StatusResponse {
   // Nodes that applied the same commands in the same order have equal digests.
   uint64 commands = 8;
   string digest = 9;
+  uint64 snapshot = 10; // index of the last entry that the node's snapshot covers
 }

@@ -1,0 +1,13 @@
+Leave client sessions out of snapshots.
+
+--- a/internal/cluster/encode.go
++++ b/internal/cluster/encode.go
+@@ -25,7 +25,7 @@
+ 	}
+ 	s := newState()
+ 	s.version, s.lastJob, s.finished = e.Version, e.LastJob, e.Finished
+-	maps.Copy(s.sessions, e.Sessions)
++	maps.Copy(s.sessions, map[uint64]*Session{})
+ 	for _, w := range e.Workers {
+ 		w.tasks = map[TaskID]struct{}{}
+ 		s.workers[w.Name] = w

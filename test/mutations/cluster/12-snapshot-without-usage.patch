@@ -1,0 +1,12 @@
+Do not count the running tasks of a worker when a snapshot is loaded.
+
+--- a/internal/cluster/encode.go
++++ b/internal/cluster/encode.go
+@@ -42,7 +42,6 @@
+ 				if w == nil {
+ 					return nil, fmt.Errorf("cluster: decode state: task %v is on unknown worker %q", id, t.Worker)
+ 				}
+-				s.occupy(w, id)
+ 			}
+ 		}
+ 	}

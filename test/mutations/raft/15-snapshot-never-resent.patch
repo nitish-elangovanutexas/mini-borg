@@ -1,0 +1,13 @@
+Wait forever for the acknowledgement of a lost snapshot.
+
+--- a/internal/raft/replication.go
++++ b/internal/raft/replication.go
+@@ -44,7 +44,7 @@
+ func (r *Raft) broadcastAppend() {
+ 	for _, p := range r.peers {
+ 		if pr := r.progress[p]; pr.snapshot != 0 {
+-			if pr.waited++; pr.waited >= snapshotRetry {
++			if pr.waited++; pr.waited < 0 {
+ 				pr.snapshot = 0
+ 			}
+ 		}

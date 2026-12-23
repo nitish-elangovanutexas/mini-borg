@@ -21,6 +21,7 @@ func TestEnumsMatchSchema(t *testing.T) {
 		raft.MsgVoteResponse:    raftpb.MessageType_MESSAGE_TYPE_VOTE_RESPONSE,
 		raft.MsgAppend:          raftpb.MessageType_MESSAGE_TYPE_APPEND,
 		raft.MsgAppendResponse:  raftpb.MessageType_MESSAGE_TYPE_APPEND_RESPONSE,
+		raft.MsgSnapshot:        raftpb.MessageType_MESSAGE_TYPE_SNAPSHOT,
 	} {
 		if int32(core) != int32(wire) {
 			t.Errorf("%v is %d in the core but %d on the wire", core, core, wire)
@@ -49,7 +50,11 @@ func TestRoundTrip(t *testing.T) {
 		Type: raft.MsgAppendResponse, From: 2, To: 1, Term: 7, Reject: true, Match: 9,
 		Prev: raft.EntryID{Index: 3, Term: 5}, Conflict: raft.EntryID{Index: 2, Term: 4},
 	}
-	for _, m := range []raft.Message{appendMessage(), response} {
+	snapshot := raft.Message{
+		Type: raft.MsgSnapshot, From: 1, To: 2, Term: 7,
+		Snapshot: &raft.Snapshot{ID: raft.EntryID{Index: 3, Term: 5}, Data: []byte("state")},
+	}
+	for _, m := range []raft.Message{appendMessage(), response, snapshot} {
 		// A field added to raft.Message but forgotten here would be lost silently.
 		got, err := fromProto(toProto(m))
 		if err != nil || !reflect.DeepEqual(got, m) {
@@ -57,7 +62,7 @@ func TestRoundTrip(t *testing.T) {
 		}
 	}
 	covered := map[string]bool{}
-	for _, m := range []raft.Message{appendMessage(), response} {
+	for _, m := range []raft.Message{appendMessage(), response, snapshot} {
 		v := reflect.ValueOf(m)
 		for i := range v.NumField() {
 			if !v.Field(i).IsZero() {
@@ -79,6 +84,11 @@ func TestMalformedMessagesAreRefused(t *testing.T) {
 		"term from future": func(m *raftpb.Message) { m.Entries[1].Term = 8 },
 		"entry type":       func(m *raftpb.Message) { m.Entries[0].Type = 7 },
 		"nil entry":        func(m *raftpb.Message) { m.Entries[0] = nil },
+		"no snapshot":      func(m *raftpb.Message) { m.Type = raftpb.MessageType_MESSAGE_TYPE_SNAPSHOT },
+		"future snapshot": func(m *raftpb.Message) {
+			m.Type = raftpb.MessageType_MESSAGE_TYPE_SNAPSHOT
+			m.Snapshot = &raftpb.Snapshot{Id: &raftpb.EntryID{Index: 1, Term: 8}}
+		},
 	} {
 		p := toProto(appendMessage())
 		mutate(p)

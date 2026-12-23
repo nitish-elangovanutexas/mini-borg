@@ -3,8 +3,7 @@
 Fault-tolerant cluster scheduler in Go with a from-scratch Raft implementation.
 
 **Status:** jobs run on workers and survive the death of a worker or of the leading
-control plane node. Snapshots, resource limits with cgroups and more benchmarks come
-next; see [DESIGN.md](DESIGN.md) for the plan and [WALKTHROUGH.md](WALKTHROUGH.md) for
+control plane node. Resource limits with cgroups and more benchmarks come next; see [DESIGN.md](DESIGN.md) for the plan and [WALKTHROUGH.md](WALKTHROUGH.md) for
 design decisions and bugs.
 
 ## What works
@@ -16,8 +15,8 @@ design decisions and bugs.
 - Workers that run tasks as Linux processes, and rescheduling when a worker is lost.
   Epochs and incarnations keep a worker that comes back from doing harm.
 - Raft without libraries: leader election with pre-vote and check-quorum, log
-  replication with fast conflict backtracking, and persistence in a checksummed
-  write-ahead log.
+  replication with fast conflict backtracking, persistence in a checksummed
+  write-ahead log, and snapshots with log compaction.
 - A deterministic simulator that runs the production consensus, scheduling and worker
   code. It drops, delays, duplicates and reorders messages, cuts links in one or both
   directions, and crashes nodes and workers, also in the middle of I/O.

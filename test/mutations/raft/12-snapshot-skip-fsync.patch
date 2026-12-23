@@ -1,0 +1,14 @@
+Rename a new log over the old one before its contents are durable.
+
+--- a/internal/wal/wal.go
++++ b/internal/wal/wal.go
+@@ -215,9 +215,6 @@
+ 	if _, err := f.Write(frame); err != nil {
+ 		return fail("write", err)
+ 	}
+-	if err := f.Sync(); err != nil {
+-		return fail("sync", err)
+-	}
+ 	if err := w.dir.Rename(tempName, fileName); err != nil {
+ 		return fail("rename", err)
+ 	}

@@ -134,6 +134,21 @@ func (s *kvStore) Apply(e raft.Entry) any {
 	return out
 }
 
+// Snapshot implements node.StateMachine. JSON objects are written in key order.
+func (s *kvStore) Snapshot() []byte {
+	b, err := json.Marshal(s.data)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// Restore implements node.StateMachine.
+func (s *kvStore) Restore(b []byte) error {
+	s.data = map[string]string{}
+	return json.Unmarshal(b, &s.data)
+}
+
 func (s *kvStore) flushed() {}
 
 // kvModel tells porcupine what a linearizable store may do. Keys are independent

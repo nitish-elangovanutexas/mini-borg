@@ -17,7 +17,17 @@ type progress struct {
 	probing bool
 
 	active bool // responded since the last checkQuorum
+
+	// snapshot is the index of a snapshot that was sent and not acknowledged yet,
+	// or 0. Until then the follower gets only heartbeats. waited counts them, so
+	// that a lost snapshot is sent again.
+	snapshot Index
+	waited   int
 }
+
+// snapshotRetry is the number of heartbeats without an acknowledgement after which
+// a snapshot is sent again. Snapshots are large, so this must not be hasty.
+const snapshotRetry = 20
 
 // appendAsLeader adds a new entry of the current term to the leader's log.
 func (r *Raft) appendAsLeader(t EntryType, data []byte) EntryID {
@@ -33,6 +43,11 @@ func (r *Raft) appendAsLeader(t EntryType, data []byte) EntryID {
 
 func (r *Raft) broadcastAppend() {
 	for _, p := range r.peers {
+		if pr := r.progress[p]; pr.snapshot != 0 {
+			if pr.waited++; pr.waited >= snapshotRetry {
+				pr.snapshot = 0
+			}
+		}
 		r.sendAppend(p)
 	}
 }
@@ -41,10 +56,17 @@ func (r *Raft) broadcastAppend() {
 // there are none, the message is a heartbeat and still tests next-1.
 func (r *Raft) sendAppend(to NodeID) {
 	pr := r.progress[to]
+	if pr.snapshot != 0 {
+		// A heartbeat that claims nothing: every log agrees before its first entry.
+		r.send(Message{Type: MsgAppend, To: to})
+		return
+	}
 	prevTerm, ok := r.log.term(pr.next - 1)
 	if !ok {
-		// The entry was compacted, so the follower needs a snapshot. This cannot
-		// happen until snapshots exist, because base stays at zero.
+		// The entry was compacted, so the follower needs a snapshot.
+		pr.snapshot, pr.waited, pr.probing = r.snapshot.ID.Index, 0, true
+		snapshot := r.snapshot // the message must not change with the next Compact
+		r.send(Message{Type: MsgSnapshot, To: to, Snapshot: &snapshot})
 		return
 	}
 	hi := min(r.log.lastIndex(), pr.next-1+Index(r.maxEntries))
@@ -61,12 +83,36 @@ func (r *Raft) sendAppend(to NodeID) {
 	}
 }
 
-func (r *Raft) handleAppend(m Message) {
+// followSender accepts the sender of m as the leader of the current term.
+func (r *Raft) followSender(m Message) {
 	if r.role == Leader {
 		panic(fmt.Sprintf("raft: safety violation: nodes %d and %d both lead term %d", r.id, m.From, r.term))
 	}
 	r.becomeFollower(r.term, m.From)
 	r.electionElapsed = 0
+}
+
+// handleSnapshot replaces the log by a snapshot if the log lacks what it covers.
+func (r *Raft) handleSnapshot(m Message) {
+	r.followSender(m)
+	id := m.Snapshot.ID
+	if t, ok := r.log.term(id.Index); id.Index <= r.log.commit {
+		// Late or repeated. Going back would undo commands that were applied.
+		id.Index = r.log.commit
+	} else if ok && t == id.Term {
+		// The entries are here, only their commit was unknown. Entries after them
+		// may have been acknowledged and must stay.
+		r.log.commit = id.Index
+	} else {
+		r.log.restart(id)
+		r.snapshot = *m.Snapshot
+		r.installing = true
+	}
+	r.send(Message{Type: MsgAppendResponse, To: m.From, Match: id.Index})
+}
+
+func (r *Raft) handleAppend(m Message) {
+	r.followSender(m)
 
 	if m.Prev.Index < r.log.commit {
 		if _, ok := r.log.term(m.Prev.Index); !ok {
@@ -121,6 +167,13 @@ func (r *Raft) handleAppendResponse(m Message) {
 	}
 	pr := r.progress[m.From]
 	pr.active = true
+	if pr.snapshot != 0 {
+		// Only an acknowledgement from which the log can continue ends the wait.
+		if m.Reject || m.Match < r.log.base.Index {
+			return
+		}
+		pr.snapshot = 0
+	}
 
 	if m.Reject {
 		// Ignore rejections that later responses have already superseded.

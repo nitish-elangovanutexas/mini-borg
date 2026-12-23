@@ -84,15 +84,15 @@ func printStatus(c *client.Client, all []*raftpb.StatusResponse) error {
 		byID[st.Id] = st
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NODE\tROLE\tTERM\tLEADER\tLAST\tCOMMIT\tAPPLIED\tCOMMANDS\tDIGEST")
+	fmt.Fprintln(w, "NODE\tROLE\tTERM\tLEADER\tLAST\tCOMMIT\tAPPLIED\tSNAPSHOT\tCOMMANDS\tDIGEST")
 	for _, id := range c.IDs() {
 		st, ok := byID[uint64(id)]
 		if !ok {
-			fmt.Fprintf(w, "%d\tunreachable\t\t\t\t\t\t\t\n", id)
+			fmt.Fprintf(w, "%d\tunreachable\t\t\t\t\t\t\t\t\n", id)
 			continue
 		}
-		fmt.Fprintf(w, "%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.12s\n",
-			st.Id, st.Role, st.Term, st.Leader, st.LastIndex, st.Commit, st.Applied, st.Commands, st.Digest)
+		fmt.Fprintf(w, "%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.12s\n",
+			st.Id, st.Role, st.Term, st.Leader, st.LastIndex, st.Commit, st.Applied, st.Snapshot, st.Commands, st.Digest)
 	}
 	return w.Flush()
 }

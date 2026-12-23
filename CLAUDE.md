@@ -6,7 +6,7 @@ plan and WALKTHROUGH.md for why things are the way they are.
 ## Status
 
 Milestones 1 (Raft under fault tests) and 2 (scheduler, workers, `mbctl`) are
-complete. Not started: snapshots, cgroups, benchmarks (milestone 3).
+complete. Milestone 3: snapshots are done; cgroups and benchmarks are not.
 
 ## Commands
 
@@ -52,14 +52,15 @@ Breaking one of these is a correctness bug even if the tests pass.
 
 1. `internal/raft` has no goroutines, clocks, I/O, or randomness other than
    `Config.Rand`. It must not iterate over a map where order affects output.
-2. Persist, then send, then apply. Only `Replica.Flush` decides this order.
+2. Persist, then send, then apply. Only `Replica.Flush` decides this order. A
+   received snapshot is loaded before the entries that follow it.
 3. A leader commits by counting replicas only for entries of its own term.
 4. The log is truncated only at a real conflict, and never at or below commit.
 5. A follower acknowledges and commits only up to the last entry covered by the
    message it is handling, not up to the end of its log.
 6. `raft.Entry` values are immutable, and log slices are never overwritten in place.
 7. Log positions are absolute `Index` values. Only `internal/raft/log.go` converts
-   them to slice offsets, so that compaction can be added later.
+   them to slice offsets, because compaction moves the start of the log.
 8. After a failed `Save` the node stops. It never retries.
 9. `internal/sim` draws all randomness from the seeded generator and uses no
    goroutines or real time. No binary imports it.
@@ -71,6 +72,11 @@ Breaking one of these is a correctness bug even if the tests pass.
 12. Workers are told only what is committed. An agent ignores other incarnations and
     older versions, and registers only while it runs nothing.
 13. A task holds its resources until its worker reports the exit or is lost.
+14. A snapshot covers only applied entries and contains everything that affects later
+    commands, including client sessions. A follower never installs one at or below its
+    commit index, and keeps the entries after it if its log matches.
+15. A new log file gets its name only after its contents are durable, and nothing is
+    acknowledged before the directory is synced. A damaged first frame is corruption.
 
 ## Conventions
 

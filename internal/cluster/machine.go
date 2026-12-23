@@ -3,6 +3,9 @@ package cluster
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
@@ -38,6 +41,44 @@ func (m *Machine) Apply(e raft.Entry) any {
 		return Result{Err: ErrUndecodable}
 	}
 	return m.state.apply(uint64(e.Index), c)
+}
+
+type machineSnapshot struct {
+	Commands uint64
+	Digest   []byte
+	State    json.RawMessage
+}
+
+// Snapshot implements node.StateMachine.
+func (m *Machine) Snapshot() []byte {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, err := json.Marshal(machineSnapshot{Commands: m.commands, Digest: m.digest[:], State: m.state.Encode()})
+	if err != nil {
+		panic(fmt.Sprintf("cluster: encode snapshot: %v", err)) // no field can fail
+	}
+	return b
+}
+
+// Restore implements node.StateMachine.
+func (m *Machine) Restore(b []byte) error {
+	var s machineSnapshot
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("cluster: decode snapshot: %w", err)
+	}
+	state, err := decodeState(s.State)
+	if err != nil {
+		return err
+	}
+	if len(s.Digest) != len(m.digest) {
+		return errors.New("cluster: decode snapshot: bad digest")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state, m.commands, m.digest = state, s.Commands, [sha256.Size]byte(s.Digest)
+	close(m.changed)
+	m.changed = make(chan struct{})
+	return nil
 }
 
 // Read runs f on the current state. f must neither modify the state nor keep

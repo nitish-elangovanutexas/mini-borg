@@ -10,6 +10,8 @@ package node
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
 )
@@ -22,6 +24,8 @@ type Storage interface {
 	// replace any stored entries at the same or later indexes. After an error
 	// the replica stops and never calls Save again.
 	Save(hs *raft.HardState, entries []raft.Entry) error
+	// SaveSnapshot atomically replaces everything stored. The same rules apply.
+	SaveSnapshot(state raft.PersistentState) error
 }
 
 // Transport sends messages to peers.
@@ -36,6 +40,20 @@ type StateMachine interface {
 	// Apply executes a committed command. The returned value goes to the
 	// proposer if it is waiting on this replica.
 	Apply(e raft.Entry) any
+	// Snapshot serialises the state after the latest applied command. Replicas in
+	// the same state must return the same bytes.
+	Snapshot() []byte
+	// Restore replaces the state by a snapshot.
+	Restore(snapshot []byte) error
+}
+
+// Compaction says when a replica replaces applied log entries by a snapshot.
+type Compaction struct {
+	// Every is the number of entries between snapshots; 0 disables them.
+	Every int
+	// Keep is the number of applied entries that stay in memory for followers
+	// that are slightly behind.
+	Keep int
 }
 
 // MaxCommandSize bounds one command. With the default batch limit it keeps a
@@ -69,23 +87,32 @@ type Replica struct {
 	storage   Storage
 	transport Transport
 	sm        StateMachine
+	compact   Compaction
 	// waiters holds proposals made here, by log index. One index can have
 	// several: a leader may lose an entry, be re-elected and reuse the index.
 	waiters map[raft.Index][]waiter
 }
 
-// NewReplica restores a replica from storage. The state machine must be empty:
-// the log is replayed into it from the start as commits are rediscovered.
-func NewReplica(cfg raft.Config, storage Storage, transport Transport, sm StateMachine) (*Replica, error) {
-	core, err := raft.New(cfg, storage.State())
+// NewReplica restores a replica from storage. The state machine must be empty: it
+// is loaded from the snapshot, and the log is replayed into it as commits are
+// rediscovered.
+func NewReplica(cfg raft.Config, c Compaction, storage Storage, transport Transport, sm StateMachine) (*Replica, error) {
+	state := storage.State()
+	core, err := raft.New(cfg, state)
 	if err != nil {
 		return nil, err
+	}
+	if state.Snapshot.ID.Index > 0 {
+		if err := sm.Restore(state.Snapshot.Data); err != nil {
+			return nil, fmt.Errorf("node: restore snapshot %+v: %w", state.Snapshot.ID, err)
+		}
 	}
 	return &Replica{
 		raft:      core,
 		storage:   storage,
 		transport: transport,
 		sm:        sm,
+		compact:   c,
 		waiters:   map[raft.Index][]waiter{},
 	}, nil
 }
@@ -119,11 +146,16 @@ func (r *Replica) Flush() error {
 	for {
 		rd, ok := r.raft.Ready()
 		if !ok {
-			return nil
+			return r.compactIfDue()
 		}
 		// Persist before send. A vote or acknowledgement that a crash could take
 		// back would let two leaders share a term or lose a committed entry.
-		if rd.HardState != nil || len(rd.Entries) > 0 {
+		if rd.Snapshot != nil {
+			state := raft.PersistentState{HardState: *rd.HardState, Snapshot: *rd.Snapshot, Entries: rd.Entries}
+			if err := r.storage.SaveSnapshot(state); err != nil {
+				return fmt.Errorf("node: persist snapshot: %w", err)
+			}
+		} else if rd.HardState != nil || len(rd.Entries) > 0 {
 			if err := r.storage.Save(rd.HardState, rd.Entries); err != nil {
 				return fmt.Errorf("node: persist: %w", err)
 			}
@@ -131,11 +163,47 @@ func (r *Replica) Flush() error {
 		for _, m := range rd.Messages {
 			r.transport.Send(m)
 		}
+		if rd.Snapshot != nil {
+			if err := r.restore(*rd.Snapshot); err != nil {
+				return err
+			}
+		}
 		for _, e := range rd.Committed {
 			r.apply(e)
 		}
 		r.raft.Advance(rd)
 	}
+}
+
+func (r *Replica) restore(s raft.Snapshot) error {
+	if err := r.sm.Restore(s.Data); err != nil {
+		return fmt.Errorf("node: restore snapshot %+v: %w", s.ID, err)
+	}
+	// The snapshot does not tell which commands led to it. The order is fixed so
+	// that the simulator stays deterministic.
+	for _, i := range slices.Sorted(maps.Keys(r.waiters)) {
+		if i > s.ID.Index {
+			break
+		}
+		for _, w := range r.waiters[i] {
+			w.done(Result{Err: ErrUnknownOutcome})
+		}
+		delete(r.waiters, i)
+	}
+	return nil
+}
+
+// compactIfDue takes a snapshot when enough entries have been applied since the
+// last one. The node does nothing else meanwhile, so the state must stay small.
+func (r *Replica) compactIfDue() error {
+	st := r.raft.Status()
+	if r.compact.Every == 0 || st.Applied < st.Snapshot.Index+raft.Index(r.compact.Every) {
+		return nil
+	}
+	if err := r.storage.SaveSnapshot(r.raft.Compact(r.sm.Snapshot(), r.compact.Keep)); err != nil {
+		return fmt.Errorf("node: persist snapshot: %w", err)
+	}
+	return nil
 }
 
 func (r *Replica) apply(e raft.Entry) {

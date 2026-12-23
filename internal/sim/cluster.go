@@ -157,6 +157,12 @@ func (a *clusterApp) Apply(e raft.Entry) any {
 	return got
 }
 
+// Snapshot implements node.StateMachine.
+func (a *clusterApp) Snapshot() []byte { return a.machine.Snapshot() }
+
+// Restore implements node.StateMachine.
+func (a *clusterApp) Restore(b []byte) error { return a.machine.Restore(b) }
+
 // onCommit advances truth and checks the scheduler's invariants on it.
 func (l *clusterWorkload) onCommit(e raft.Entry) {
 	var version uint64
@@ -412,7 +418,7 @@ func (u *user) finish(r *request, res node.Result) {
 	}
 	w := u.l.w
 	if res.Err != nil {
-		if !errors.Is(res.Err, raft.ErrNotLeader) && !errors.Is(res.Err, node.ErrSuperseded) {
+		if !errors.Is(res.Err, raft.ErrNotLeader) && !errors.Is(res.Err, node.ErrSuperseded) && !errors.Is(res.Err, node.ErrUnknownOutcome) {
 			w.fail(fmt.Errorf("user %d: unexpected error: %w", u.id, res.Err))
 		}
 		w.stats.OpsRejected++

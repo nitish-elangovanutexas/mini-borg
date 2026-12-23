@@ -1,0 +1,13 @@
+Drop the entries after a snapshot, although they match and may have been acknowledged.
+
+--- a/internal/raft/replication.go
++++ b/internal/raft/replication.go
+@@ -99,7 +99,7 @@
+ 	if t, ok := r.log.term(id.Index); id.Index <= r.log.commit {
+ 		// Late or repeated. Going back would undo commands that were applied.
+ 		id.Index = r.log.commit
+-	} else if ok && t == id.Term {
++	} else if ok && t == id.Term && false {
+ 		// The entries are here, only their commit was unknown. Entries after them
+ 		// may have been acknowledged and must stay.
+ 		r.log.commit = id.Index
