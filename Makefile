@@ -1,0 +1,61 @@
+# `make check` runs what CI runs.
+
+SEEDS ?= 10000
+START ?= 1
+STATICCHECK = go tool -modfile=tools/go.mod staticcheck
+
+.PHONY: build
+build: ## Build all binaries into bin/
+	go build -o bin/ ./cmd/...
+
+.PHONY: test
+test: ## Run all tests, including a small seed sweep
+	go test ./...
+
+.PHONY: race
+race: ## Run all tests under the race detector
+	go test -race ./...
+
+.PHONY: lint
+lint: ## gofmt, vet, staticcheck, and no simulator code in binaries
+	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; echo "run gofmt"; exit 1; }
+	go vet ./...
+	$(STATICCHECK) ./...
+	@! go list -deps ./cmd/... | grep internal/sim || { echo "a binary imports the simulator"; exit 1; }
+
+.PHONY: sweep
+sweep: ## Run SEEDS simulator seeds from START
+	go test ./internal/sim -run TestSweep -count=1 -v -timeout 60m -sim.seeds $(SEEDS) -sim.start $(START)
+
+.PHONY: replay
+replay: ## Replay one simulator seed with a full trace: make replay SEED=42
+	@test -n "$(SEED)" || { echo "usage: make replay SEED=<seed>"; exit 2; }
+	go test ./internal/sim -run TestSeed -count=1 -v -sim.seed $(SEED)
+
+.PHONY: mutation
+mutation: ## Break the code on purpose and check that tests notice
+	scripts/mutation-test.sh
+
+.PHONY: proto
+proto: ## Regenerate protobuf code with pinned tools
+	scripts/generate-proto.sh
+
+.PHONY: proto-check
+proto-check: proto ## Fail if the committed protobuf code is stale
+	git diff --exit-code -- proto
+
+.PHONY: demo
+demo: ## Run 3 nodes, kill the leader, watch recovery
+	scripts/demo.sh 3
+
+.PHONY: failover
+failover: build ## Measure leader failover time
+	bin/failover
+
+.PHONY: check
+check: build lint race proto-check
+	$(MAKE) sweep SEEDS=1500
+
+.PHONY: help
+help:
+	@grep -hE '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/^([a-z-]+):.*## /\1\t/' | expand -t 14
