@@ -78,14 +78,19 @@ make demo              # 3 nodes, 3 workers; run out of memory, kill -9 a worker
 scripts/demo.sh 5      # the same with 5 nodes
 ```
 
-By hand, with one terminal per process:
+By hand, run `make build` once, then use one terminal per process. Set the variable in
+**each** terminal first:
 
 ```
-make build
 export MINI_BORG_PEERS=1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103
-bin/mbnode -id 1 -peers $MINI_BORG_PEERS -data /tmp/mb/1        # likewise for 2 and 3
-scripts/with-cgroup.sh bin/mbworker -name w1 -peers $MINI_BORG_PEERS -dir /tmp/mb/w1 -cpu 2 -memory 2GiB
-bin/mbctl submit -name web -replicas 2 -cpu 0.5 -memory 128MiB sleep 1000
+```
+
+```
+bin/mbnode -id 1 -peers "$MINI_BORG_PEERS" -data /tmp/mb/1      # terminal 1
+bin/mbnode -id 2 -peers "$MINI_BORG_PEERS" -data /tmp/mb/2      # terminal 2
+bin/mbnode -id 3 -peers "$MINI_BORG_PEERS" -data /tmp/mb/3      # terminal 3
+scripts/with-cgroup.sh bin/mbworker -name w1 -peers "$MINI_BORG_PEERS" -dir /tmp/mb/w1 -cpu 2 -memory 2GiB   # terminal 4
+bin/mbctl submit -name web -replicas 2 -cpu 0.5 -memory 128MiB sleep 1000   # terminal 5
 bin/mbctl inspect 1
 ```
 
@@ -164,8 +169,8 @@ From `make test-cgroups`, which also runs in CI:
 
 | Task | Limit | Result |
 |---|---|---|
-| Two busy loops | 0.2 cores | used 0.21 cores |
-| The same | 1.5 cores | used 1.51 cores |
+| Two busy loops | 0.2 cores | used 0.21 to 0.22 cores |
+| The same | 1.5 cores | used 1.51 to 1.53 cores |
 | Allocates 100 MiB | 200 MiB | succeeds |
 | The same | 50 MiB | killed: `out of memory: used more than 50MiB` |
 
@@ -176,8 +181,8 @@ Time from killing the leader with SIGKILL until a client's write is committed ag
 
 | Nodes | Min | Median | p95 | Max |
 |---|---|---|---|---|
-| 3 | 192 ms | 305 ms | 439 ms | 511 ms |
-| 5 | 175 ms | 245 ms | 365 ms | 513 ms |
+| 3 | 180 ms | 293 ms | 390 ms | 427 ms |
+| 5 | 171 ms | 260 ms | 333 ms | 490 ms |
 
 Before each kill, all nodes agree and a random 0 to 200 ms pass. The client tries every
 survivor about once per millisecond. Heartbeats are sent every 50 ms and election timeouts
@@ -188,23 +193,27 @@ are random in 200 to 400 ms, so most of the time goes into noticing the failure.
 Time from killing a worker with SIGKILL until the control plane knows that its task runs
 on another worker, over 20 kills with 3 nodes and 3 workers:
 
-| Min | Median | p95 | Max |
-|---|---|---|---|
-| 2.62 s | 2.81 s | 3.02 s | 3.03 s |
+| Job | Min | Median | p95 | Max |
+|---|---|---|---|---|
+| Default | 2.59 s | 2.74 s | 3.00 s | 3.03 s |
+| `-kill-when-disconnected 5s` | 9.68 s | 9.99 s | 10.18 s | 12.60 s |
 
 Workers send heartbeats every 500 ms and are given up after 3 s of silence. The silence is
 counted from the last heartbeat, so the time can be shorter than 3 s. Between the new
-placement and the report that the task runs, 13 ms passed (difference of the medians).
+placement and the report that the task runs, 8 ms passed (difference of the medians).
+With the option, the control plane also waits 1.01 × 5 s + 2 s until the old task must be
+dead.
 
 ### Placement throughput
 
-1,949 jobs per second (median of 5 runs with new clusters; 1,746 to 2,051), each run with
+2,273 jobs per second (median of 5 runs with new clusters; 2,024 to 2,625), each run with
 5,000 jobs of one task, 64 clients that each wait for one answer before the next request, 3
-nodes and 100 workers. In the median run, a submission was acknowledged after 32 ms and its
-worker was told to start it after 80 ms (medians); by then both the job and its placement
+nodes and 100 workers. In the median run, a submission was acknowledged after 27 ms and its
+worker was told to start it after 70 ms (medians); by then both the job and its placement
 had been committed by a majority with fsync. The nodes are real processes. The workers
 speak the real protocol but only pretend to start tasks, so this measures the control plane
 and not how fast a laptop creates processes.
 
-Other programs used one to two cores during part of the failover runs. Two runs with 3 nodes
-had medians of 299 and 305 ms; the table shows the second.
+Other programs used about one core during most of the failover and recovery runs. The
+throughput runs were made one by one (`bin/bench throughput -runs 1`), each when the machine
+was idle: with a compiler running next to it, the rate fell as low as 1,260.
