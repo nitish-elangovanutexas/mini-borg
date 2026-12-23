@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package miniborg.raft.v1;
+
+option go_package = "github.com/nitish-elangovanutexas/mini-borg/proto/raftpb";
+
+// RaftTransport carries protocol messages between cluster members.
+service RaftTransport {
+  // Stream is one direction of a link: the sender keeps it open and pushes
+  // messages. Protocol responses travel over the receiver's own stream back.
+  rpc Stream(stream Message) returns (StreamSummary);
+}
+
+// Control lets tools talk to a single node.
+service Control {
+  // Propose replicates a command and returns once this node has applied it.
+  //
+  // FAILED_PRECONDITION: this node is not the leader; nothing happened.
+  // ABORTED:             the command lost its place in the log; nothing happened.
+  // Anything else:       the outcome is unknown.
+  rpc Propose(ProposeRequest) returns (ProposeResponse);
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+message StreamSummary {}
+
+enum EntryType {
+  ENTRY_TYPE_COMMAND = 0;
+  ENTRY_TYPE_NOOP = 1;
+}
+
+message Entry {
+  uint64 index = 1;
+  uint64 term = 2;
+  EntryType type = 3;
+  bytes data = 4;
+}
+
+message EntryID {
+  uint64 index = 1;
+  uint64 term = 2;
+}
+
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_PRE_VOTE = 1;
+  MESSAGE_TYPE_PRE_VOTE_RESPONSE = 2;
+  MESSAGE_TYPE_VOTE = 3;
+  MESSAGE_TYPE_VOTE_RESPONSE = 4;
+  MESSAGE_TYPE_APPEND = 5;
+  MESSAGE_TYPE_APPEND_RESPONSE = 6;
+}
+
+// Message mirrors raft.Message; see internal/raft/types.go for the meaning of
+// each field.
+message Message {
+  MessageType type = 1;
+  uint64 from = 2;
+  uint64 to = 3;
+  uint64 term = 4;
+  EntryID prev = 5;
+  repeated Entry entries = 6;
+  uint64 commit = 7;
+  bool reject = 8;
+  uint64 match = 9;
+  EntryID conflict = 10;
+}
+
+message ProposeRequest {
+  bytes command = 1;
+}
+
+message ProposeResponse {
+  EntryID id = 1;
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  uint64 id = 1;
+  uint64 term = 2;
+  string role = 3;
+  uint64 leader = 4; // 0 if unknown
+  uint64 last_index = 5;
+  uint64 commit = 6;
+  uint64 applied = 7;
+  // Commands applied since this process started, and a hash chained over them.
+  // Nodes that applied the same commands in the same order have equal digests.
+  uint64 commands = 8;
+  string digest = 9;
+}
