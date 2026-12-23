@@ -1,0 +1,13 @@
+Truncate on every append, even without a conflict.
+
+--- a/internal/raft/log.go
++++ b/internal/raft/log.go
+@@ -89,7 +89,7 @@
+ // MsgAppend erase entries that were already acknowledged to the leader.
+ func (l *raftLog) appendAt(ents []Entry) {
+ 	for i, e := range ents {
+-		if t, ok := l.term(e.Index); ok && t == e.Term {
++		if t, ok := l.term(e.Index); ok && t == e.Term && e.Index <= l.commit {
+ 			continue
+ 		}
+ 		l.truncateFrom(e.Index)

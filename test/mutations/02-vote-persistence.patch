@@ -1,0 +1,13 @@
+Do not persist the vote.
+
+--- a/internal/raft/raft.go
++++ b/internal/raft/raft.go
+@@ -236,7 +236,7 @@
+ 	return r.log.slice(r.log.base.Index+1, r.log.lastIndex())
+ }
+ 
+-func (r *Raft) hardState() HardState { return HardState{Term: r.term, Vote: r.vote} }
++func (r *Raft) hardState() HardState { return HardState{Term: r.term} }
+ 
+ func (r *Raft) quorum() int { return (len(r.peers)+1)/2 + 1 }
+ 

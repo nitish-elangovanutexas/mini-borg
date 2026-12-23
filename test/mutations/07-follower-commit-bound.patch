@@ -1,0 +1,13 @@
+Let a follower commit entries the leader has not vouched for.
+
+--- a/internal/raft/replication.go
++++ b/internal/raft/replication.go
+@@ -96,7 +96,7 @@
+ 	// log may extend past it with entries the leader does not have, so neither
+ 	// the acknowledgement nor the commit index may use lastIndex().
+ 	match := m.Prev.Index + Index(len(m.Entries))
+-	r.log.commit = max(r.log.commit, min(m.Commit, match))
++	r.log.commit = max(r.log.commit, min(m.Commit, r.log.lastIndex()))
+ 	r.send(Message{Type: MsgAppendResponse, To: m.From, Prev: m.Prev, Match: match})
+ }
+ 

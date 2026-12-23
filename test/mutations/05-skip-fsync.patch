@@ -1,0 +1,13 @@
+Report a save as durable without syncing the file.
+
+--- a/internal/wal/wal.go
++++ b/internal/wal/wal.go
+@@ -116,7 +116,7 @@
+ 		w.err = fmt.Errorf("wal: write: %w", err)
+ 		return w.err
+ 	}
+-	if err := w.file.Sync(); err != nil {
++	if err := error(nil); err != nil {
+ 		w.err = fmt.Errorf("wal: sync: %w", err)
+ 		return w.err
+ 	}

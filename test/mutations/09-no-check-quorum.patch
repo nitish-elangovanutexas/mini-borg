@@ -1,0 +1,13 @@
+Never step down after losing contact with the majority.
+
+--- a/internal/raft/election.go
++++ b/internal/raft/election.go
+@@ -137,7 +137,7 @@
+ 		}
+ 		r.progress[p].active = false
+ 	}
+-	if active < r.quorum() {
++	if active < 0 {
+ 		r.becomeFollower(r.term, None)
+ 	}
+ }
