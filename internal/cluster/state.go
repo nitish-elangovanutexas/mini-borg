@@ -72,6 +72,15 @@ func (s *State) Assignments(worker string, incarnation uint64) Assignments {
 	return a
 }
 
+// AssignmentsChanged returns the version in which the assignments of a worker last
+// changed. It is much cheaper than comparing them.
+func (s *State) AssignmentsChanged(worker string) uint64 {
+	if w := s.workers[worker]; w != nil {
+		return w.changed
+	}
+	return 0
+}
+
 // News reduces a report to the parts that would change the state.
 func (s *State) News(r WorkerReport) []TaskReport {
 	if s.current(r.Worker, r.Incarnation) == nil {
@@ -193,8 +202,10 @@ func (s *State) stop(id JobID) Result {
 	if !job.Finished() {
 		job.StopRequested = true
 		for i := range job.Tasks {
-			if job.Tasks[i].State == Pending {
+			if t := &job.Tasks[i]; t.State == Pending {
 				s.finish(TaskID{id, i}, Stopped)
+			} else if t.State.Placed() {
+				s.workers[t.Worker].changed = s.version
 			}
 		}
 	}
@@ -209,7 +220,7 @@ func (s *State) register(r Registration) Result {
 		s.lose(old)
 	}
 	s.workers[r.Worker] = &Worker{
-		Name: r.Worker, Capacity: r.Capacity, Incarnation: s.version, Alive: true, tasks: map[TaskID]struct{}{},
+		Name: r.Worker, Capacity: r.Capacity, Incarnation: s.version, Alive: true, tasks: map[TaskID]struct{}{}, changed: s.version,
 	}
 	return Result{ID: s.version}
 }
@@ -219,6 +230,7 @@ func (s *State) register(r Registration) Result {
 // next placement raises the epoch.
 func (s *State) lose(w *Worker) {
 	w.Alive = false
+	w.changed = s.version
 	for _, id := range w.Tasks() {
 		job := s.jobs[id.Job]
 		task := &job.Tasks[id.Index]
@@ -310,11 +322,13 @@ func (s *State) addPending(id TaskID) {
 }
 
 func (s *State) occupy(w *Worker, id TaskID) {
+	w.changed = s.version
 	w.tasks[id] = struct{}{}
 	w.used = w.used.Add(s.jobs[id.Job].Spec.Resources)
 }
 
 func (s *State) unplace(w *Worker, id TaskID) {
+	w.changed = s.version
 	delete(w.tasks, id)
 	w.used = w.used.Sub(s.jobs[id.Job].Spec.Resources)
 }

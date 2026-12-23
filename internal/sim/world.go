@@ -59,6 +59,11 @@ type Options struct {
 	// these windows, and they are where the commit rule and vote persistence
 	// matter.
 	ElectionCrash float64
+	// Churn is the chance that a new leader reaches few of the others, and
+	// after a short time crashes or is reachable again. A series of such leaders
+	// leaves entries of several terms on few nodes each, which is the state in
+	// which the rules for elections and commits matter.
+	Churn float64
 	// Compaction is far more frequent than in production, so that short runs
 	// contain many snapshots.
 	Compaction node.Compaction
@@ -73,7 +78,7 @@ func randomOptions(rng *rand.Rand) Options {
 	}
 	return Options{
 		Nodes:         3 + 2*rng.IntN(2),
-		MaxEntries:    []int{1, 2, 8, 64}[rng.IntN(4)],
+		MaxEntries:    []int{1, 1, 2, 8, 64}[rng.IntN(5)],
 		Drop:          maybe(0.6, 0.25),
 		Duplicate:     maybe(0.6, 0.25),
 		MaxDelay:      []int64{2 * ms, 20 * ms, 100 * ms}[rng.IntN(3)],
@@ -83,6 +88,7 @@ func randomOptions(rng *rand.Rand) Options {
 		Partitions:    rng.IntN(4) != 0,
 		FaultInterval: 50*ms + rng.Int64N(600*ms),
 		ElectionCrash: maybe(0.5, 0.6),
+		Churn:         maybe(0.5, 1),
 		Compaction: node.Compaction{
 			Every: []int{0, 3, 10, 40}[rng.IntN(4)],
 			Keep:  []int{0, 2, 10}[rng.IntN(3)],
@@ -96,6 +102,7 @@ type Stats struct {
 	Crashes, CrashesDuringIO, TornWrites int
 	CrashesDuringRecovery                int
 	Partitions, OneWayPartitions         int
+	Churned                              int // leaders
 	Delivered, Dropped, Duplicated       int
 	Truncations                          int // counts only logs that got shorter
 	SnapshotsTaken, SnapshotsInstalled   int
@@ -117,6 +124,7 @@ func (s *Stats) add(o Stats) {
 	s.TornWrites += o.TornWrites
 	s.Partitions += o.Partitions
 	s.OneWayPartitions += o.OneWayPartitions
+	s.Churned += o.Churned
 	s.Delivered += o.Delivered
 	s.Dropped += o.Dropped
 	s.Duplicated += o.Duplicated
@@ -189,6 +197,9 @@ type simNode struct {
 	stored  raft.Index   // the snapshot found on disk at the latest start
 	ledTerm raft.Term    // latest term this node was seen leading
 	checked checkedState // what the checker last saw of this node
+	// onDisk is what the node will remember when it starts again. It is set while
+	// the node is down.
+	onDisk raft.PersistentState
 
 	incarnation  int
 	tick         int64 // this incarnation's tick length; clocks drift
@@ -462,6 +473,10 @@ func (n *simNode) observe() {
 	n.checked = now
 	if err := n.w.check.observe(st, log); err != nil {
 		n.w.fail(err)
+	} else if len(n.w.check.committed) > now.committed {
+		if err := n.w.check.commitIsFinal(n.w.logs()); err != nil {
+			n.w.fail(err)
+		}
 	}
 	if st.Role == raft.Leader && st.Term > n.ledTerm {
 		n.ledTerm = st.Term
@@ -469,7 +484,44 @@ func (n *simNode) observe() {
 		if !n.w.quiescing && n.w.chance(n.w.opts.ElectionCrash) {
 			n.ioBudget = 1 + n.w.rng.IntN(20)
 		}
+		if !n.w.quiescing && n.w.chance(n.w.opts.Churn) {
+			n.churn()
+		}
 	}
+}
+
+func (n *simNode) churn() {
+	links := n.w.cut[n.id-1]
+	for to := range links {
+		if to != int(n.id-1) && n.w.rng.IntN(4) != 0 {
+			links[to] = true
+		}
+	}
+	n.w.stats.Churned++
+	n.w.tracef("churn: cut links %v", n.w.cutLinks())
+	incarnation, crash := n.incarnation, n.w.opts.Crashes && n.w.rng.IntN(2) == 0
+	n.w.after(n.w.between(0, 300*ms), func() {
+		if n.w.quiescing {
+			return
+		}
+		clear(links)
+		if crash && n.replica != nil && n.incarnation == incarnation {
+			n.crash()
+		}
+	})
+}
+
+// logs returns the log of every node, whether it is up or not.
+func (w *World) logs() []logView {
+	var logs []logView
+	for _, n := range w.nodes {
+		if n.replica != nil {
+			logs = append(logs, logView{n.id, n.replica.Status().Base, n.replica.Entries()})
+		} else {
+			logs = append(logs, logView{n.id, n.onDisk.Snapshot.ID, n.onDisk.Entries})
+		}
+	}
+	return logs
 }
 
 // spendIO counts one I/O operation and reports whether the power is off.
@@ -492,6 +544,10 @@ func (n *simNode) crash() {
 	n.w.tracef("node %d crashes (unsynced data left: %v)", n.id, torn)
 	n.replica = nil
 	n.checked = checkedState{}
+	var err error
+	if n.onDisk, err = n.disk.recoverable(); err != nil {
+		n.w.fail(fmt.Errorf("node %d will not recover: %w", n.id, err))
+	}
 	n.dead = false
 	n.ioBudget = 0
 

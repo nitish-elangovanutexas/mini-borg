@@ -27,7 +27,7 @@ func decodeState(b []byte) (*State, error) {
 	s.version, s.lastJob, s.finished = e.Version, e.LastJob, e.Finished
 	maps.Copy(s.sessions, e.Sessions)
 	for _, w := range e.Workers {
-		w.tasks = map[TaskID]struct{}{}
+		w.tasks, w.changed = map[TaskID]struct{}{}, s.version
 		s.workers[w.Name] = w
 	}
 	for _, j := range e.Jobs { // in ascending order, as the pending queue needs it

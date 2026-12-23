@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 
+	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/wal"
 )
 
@@ -73,6 +74,19 @@ func (d *disk) Sync() error {
 	}
 	d.durable, d.changes = maps.Clone(d.names), nil
 	return nil
+}
+
+// recoverable returns what a process that started now would read from the disk.
+func (d *disk) recoverable() (raft.PersistentState, error) {
+	c := newDisk(func() bool { return false })
+	for name, f := range d.names {
+		c.names[name] = &file{data: slices.Clone(f.data)} // recovery may repair it
+	}
+	log, err := wal.New(c)
+	if err != nil {
+		return raft.PersistentState{}, err
+	}
+	return log.State(), nil
 }
 
 // crash replaces the contents by one of the states a power loss could leave

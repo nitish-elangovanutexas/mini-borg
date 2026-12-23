@@ -282,6 +282,34 @@ func TestInvalidCommandsAreRejected(t *testing.T) {
 	f.requireState(TaskID{job, 0}, Pending, 0)
 }
 
+// Whoever waits for news about a worker looks only at AssignmentsChanged.
+func TestAssignmentsChanged(t *testing.T) {
+	f := newFixture(t)
+	a, b := f.worker("a", 1000), f.worker("b", 1000)
+	id := f.submit(spec("job", 300, 2))
+	task := TaskID{id, 0}
+	changed := func(worker string) bool {
+		return f.m.state.AssignmentsChanged(worker) == f.m.state.Version()
+	}
+	for _, step := range []struct {
+		name string
+		do   func()
+		want bool
+	}{
+		{"placement", func() { f.apply(place(task, "a", a)) }, true},
+		{"placement elsewhere", func() { f.apply(place(TaskID{id, 1}, "b", b)) }, false},
+		{"stop", func() { f.stop(id) }, true},
+		{"exit", func() { f.apply(exited("a", a, task, 1, 0)) }, true},
+		{"nothing", func() { f.apply(Command{}) }, false},
+		{"loss", func() { f.apply(Command{Lost: &Lost{"a", a}}) }, true},
+		{"registration", func() { f.worker("a", 1000) }, true},
+	} {
+		if step.do(); changed("a") != step.want {
+			t.Errorf("%s: changed = %v, want %v", step.name, !step.want, step.want)
+		}
+	}
+}
+
 // A replica that starts from a snapshot must continue exactly like one that
 // applied every command itself, including the memory of past requests.
 func TestRestoredStateContinuesAlike(t *testing.T) {

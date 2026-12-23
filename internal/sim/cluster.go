@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/nitish-elangovanutexas/mini-borg/internal/agent"
@@ -38,10 +39,16 @@ type clusterWorkload struct {
 	processes map[agent.Key]*process   // every process ever started
 	submitted map[string]cluster.JobID // every job ever applied, by its unique name
 	answered  []cluster.JobID          // by order of the answers to users
+	work      map[string]workerView    // what each worker should do, after the latest command
 
 	// isSettled caches settled, which is asked after every event. Whatever could
 	// change the answer sets unsure.
 	isSettled, unsure bool
+}
+
+type workerView struct {
+	changed     uint64
+	assignments cluster.Assignments
 }
 
 type assignment struct {
@@ -56,6 +63,7 @@ func newClusterWorkload(w *World) workload {
 		truth:        cluster.NewMachine(),
 		assigned:     map[agent.Key]assignment{},
 		processes:    map[agent.Key]*process{},
+		work:         map[string]workerView{},
 		submitted:    map[string]cluster.JobID{},
 		unsure:       true,
 	}
@@ -212,6 +220,13 @@ func (l *clusterWorkload) checkState(s *cluster.State) error {
 		}
 	}
 	for _, w := range s.Workers() {
+		// A node tells a worker only about changes that the state admits to.
+		now := workerView{s.AssignmentsChanged(w.Name), s.Assignments(w.Name, w.Incarnation)}
+		now.assignments.Version = 0
+		if old := l.work[w.Name]; old.changed == now.changed && !reflect.DeepEqual(old, now) {
+			return fmt.Errorf("the assignments of %s changed unnoticed from %+v to %+v", w.Name, old.assignments, now.assignments)
+		}
+		l.work[w.Name] = now
 		if w.Alive && !used[w.Name].Fits(w.Capacity) {
 			return fmt.Errorf("overcommit: tasks on %s need %+v of %+v", w.Name, used[w.Name], w.Capacity)
 		}

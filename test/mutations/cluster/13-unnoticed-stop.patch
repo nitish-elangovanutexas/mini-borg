@@ -1,0 +1,13 @@
+Do not notice that a stopped job changes what its workers should do.
+
+--- a/internal/cluster/state.go
++++ b/internal/cluster/state.go
+@@ -204,8 +204,6 @@
+ 		for i := range job.Tasks {
+ 			if t := &job.Tasks[i]; t.State == Pending {
+ 				s.finish(TaskID{id, i}, Stopped)
+-			} else if t.State.Placed() {
+-				s.workers[t.Worker].changed = s.version
+ 			}
+ 		}
+ 	}
