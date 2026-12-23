@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,14 +49,19 @@ type testCluster struct {
 	client  *client.Client
 }
 
+var clusters atomic.Int32
+
 func newTestCluster(t *testing.T) *testCluster {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
 	tc := &testCluster{t: t, ctx: ctx, peers: map[raft.NodeID]string{}, dir: t.TempDir(), members: map[raft.NodeID]*member{}}
+	// Every cluster has a loopback address of its own. On 127.0.0.1 an outgoing
+	// connection of any process could take the port of a node that is down.
+	host := fmt.Sprintf("127.0.1.%d", clusters.Add(1))
 	listeners := map[raft.NodeID]net.Listener{}
 	for id := raft.NodeID(1); id <= 3; id++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
+		l, err := net.Listen("tcp", host+":0")
 		if err != nil {
 			t.Fatal(err)
 		}
