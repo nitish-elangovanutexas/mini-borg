@@ -1,0 +1,30 @@
+name: Random seeds
+
+# Explores simulator seeds that no run has tried before. A failure here is not
+# the fault of the latest commit, so it does not block pushes; the run summary
+# lists the failing seeds and how to replay them.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Number of seeds
+        default: "20000"
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Sweep
+        env:
+          SEEDS: ${{ inputs.seeds || '20000' }}
+        run: scripts/random-sweep.sh "$SEEDS"

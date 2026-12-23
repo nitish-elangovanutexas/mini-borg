@@ -32,10 +32,10 @@ jobs:
         run: make lint
       - name: Test with race detector
         run: make race
-      # New seeds on every run, so that CI keeps exploring. A failure prints the
-      # seed and the command that replays it.
+      # Always the same seeds, so that a red build is caused by the commit under
+      # test. random-seeds.yml explores new ones.
       - name: Seed sweep
-        run: make sweep SEEDS=1500 START=${{ github.run_number }}00000
+        run: make sweep SEEDS=1500
       - name: Demo
         run: make demo
       - name: Generated protobuf code is fresh

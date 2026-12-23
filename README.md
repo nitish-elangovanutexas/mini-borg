@@ -62,7 +62,7 @@ that reproduces it.
 10,000 simulator seeds pass (`make sweep SEEDS=10000 START=1`, 50 s on the laptop
 described below). Together they contain 60,854 elected leaders, 149,633 crashes,
 131,628 partitions, 425,572 committed entries and 329,936 completed client
-operations. CI runs 1,500 new seeds on every push.
+operations. CI runs seeds 1 to 1,500 on every push, and a weekly job runs 20,000 random ones.
 
 Removing any one of nine protocol or durability rules makes at least one test fail;
 the [walkthrough](WALKTHROUGH.md#does-the-test-harness-work) has the details.
