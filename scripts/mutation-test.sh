@@ -3,31 +3,44 @@
 # it is applied to a temporary copy of the tree, and at least one test must then
 # fail. The working tree is never modified.
 #
-# Usage: scripts/mutation-test.sh [max seeds per mutation]
+# The directory of a patch names the simulator workload that should notice it.
+# Several patches run at once, each on its share of the processors.
+#
+# Usage: scripts/mutation-test.sh [max seeds per mutation] [patch...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 seeds=${1:-3000}
+shift || true
+if (($# > 0)); then patches=("$@"); else patches=(test/mutations/*/*.patch); fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-survived=0
-for patch in test/mutations/*.patch; do
-  name=$(basename "$patch" .patch)
+parallel=4
+GOMAXPROCS=$(($(nproc) / parallel))
+((GOMAXPROCS > 0)) || GOMAXPROCS=1
+export GOMAXPROCS
+
+check() {
+  local patch=$1 load name tree targeted sweep targeted_ok=0 sweep_ok=0
+  load=$(basename "$(dirname "$patch")")
+  name=$load/$(basename "$patch" .patch)
   tree=$work/$name
-  mkdir "$tree"
-  cp -r go.mod go.sum internal "$tree/"
-  patch -s -d "$tree" -p1 <"$patch"
+  mkdir -p "$tree"
+  cp -r go.mod go.sum internal proto "$tree/"
   echo "== $name: $(head -1 "$patch")"
+  if ! patch -s -d "$tree" -p1 <"$patch"; then
+    echo "   the patch no longer applies"
+    return 1
+  fi
 
   # The sweep stops by itself after a few failing seeds.
-  (cd "$tree" && go test ./internal/raft ./internal/node ./internal/wal >targeted.log 2>&1) &
-  (cd "$tree" && go test ./internal/sim -run TestSweep -v -sim.seeds "$seeds" >sweep.log 2>&1) && sweep_ok=1 || sweep_ok=0
-  wait $! && targeted_ok=1 || targeted_ok=0
+  (cd "$tree" && go list ./internal/... | grep -v /sim | xargs go test >targeted.log 2>&1) && targeted_ok=1
+  (cd "$tree" && go test ./internal/sim -run "TestSweep${load^}" -v -timeout 30m -sim.seeds "$seeds" >sweep.log 2>&1) && sweep_ok=1
   targeted=$(<"$tree/targeted.log")
   sweep=$(<"$tree/sweep.log")
-  if grep -q 'build failed' <<<"$targeted$sweep"; then
-    echo "   mutated code does not compile"
-    exit 1
+  if grep -qE 'build failed|no tests to run' <<<"$targeted$sweep"; then
+    echo "   mutated code does not compile, or there is no such workload"
+    return 1
   fi
 
   if ((targeted_ok)); then
@@ -39,7 +52,21 @@ for patch in test/mutations/*.patch; do
   grep -E 'seed [0-9]+ failed:' <<<"$sweep" | sed -E 's/^.*(seed [0-9]+ failed)/   \1/' | cut -c1-200 || true
   if ((targeted_ok && sweep_ok)); then
     echo "   SURVIVED: no test noticed"
-    survived=1
+    return 1
   fi
+}
+
+failed=0
+pids=() outs=()
+finish_first() {
+  wait "${pids[0]}" || failed=1
+  cat "${outs[0]}"
+  pids=("${pids[@]:1}") outs=("${outs[@]:1}")
+}
+for i in "${!patches[@]}"; do
+  if ((${#pids[@]} == parallel)); then finish_first; fi
+  check "${patches[$i]}" >"$work/$i.out" 2>&1 &
+  pids+=($!) outs+=("$work/$i.out")
 done
-exit $survived
+while ((${#pids[@]} > 0)); do finish_first; done
+exit $failed

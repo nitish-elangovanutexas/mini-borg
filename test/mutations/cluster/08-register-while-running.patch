@@ -1,0 +1,13 @@
+Register while processes of the previous incarnation still run.
+
+--- a/internal/agent/agent.go
++++ b/internal/agent/agent.go
+@@ -68,7 +68,7 @@
+ func (a *Agent) Incarnation() uint64 { return a.incarnation }
+ 
+ // NeedsRegistration reports whether the agent should register now.
+-func (a *Agent) NeedsRegistration() bool { return a.incarnation == 0 && len(a.tasks) == 0 }
++func (a *Agent) NeedsRegistration() bool { return a.incarnation == 0 }
+ 
+ // Registered handles the answer to a registration.
+ func (a *Agent) Registered(incarnation uint64) {

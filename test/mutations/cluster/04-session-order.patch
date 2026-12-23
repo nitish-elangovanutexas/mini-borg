@@ -1,0 +1,13 @@
+Run a request that a later one of its session has overtaken.
+
+--- a/internal/cluster/state.go
++++ b/internal/cluster/state.go
+@@ -162,8 +162,6 @@
+ 	switch {
+ 	case c.Seq == session.Seq:
+ 		return session.Result
+-	case c.Seq < session.Seq:
+-		return Result{Err: ErrOutOfOrder}
+ 	}
+ 	session.Seq, session.Result = c.Seq, run()
+ 	return session.Result

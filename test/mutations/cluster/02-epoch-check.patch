@@ -1,0 +1,13 @@
+Accept reports about earlier assignments of a task.
+
+--- a/internal/cluster/state.go
++++ b/internal/cluster/state.go
+@@ -103,7 +103,7 @@
+ 		return nil
+ 	}
+ 	task := &job.Tasks[t.Task.Index]
+-	if !task.State.Placed() || task.Epoch != t.Epoch || task.Worker != r.Worker {
++	if !task.State.Placed() || false {
+ 		return nil
+ 	}
+ 	return task

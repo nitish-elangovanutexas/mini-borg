@@ -8,15 +8,17 @@
 //
 // A run has two phases. During the chaos phase, faults and clients act at random
 // and safety is checked after every event. Then all faults stop, and the cluster
-// must elect a leader, commit a new command and converge. Finally the clients'
-// history is checked for linearizability.
+// must elect a leader, commit a new command and converge.
+//
+// What runs on top of the log is a workload. The key-value workload (kv.go,
+// client.go) judges the log itself: its history must be linearizable. The
+// scheduler workload (cluster.go) adds workers and users to the same nodes.
 package sim
 
 import (
 	"container/heap"
 	"errors"
 	"fmt"
-	"maps"
 	"math/rand/v2"
 	"runtime/debug"
 	"slices"
@@ -32,8 +34,6 @@ const (
 	second = 1000 * ms
 
 	chaosDuration = 8 * second
-	// recoveryLimit is generous: it allows for many split votes in a row.
-	recoveryLimit = 20 * second
 
 	tickInterval   = 10 * ms
 	electionTicks  = 20
@@ -92,7 +92,11 @@ type Stats struct {
 	Delivered, Dropped, Duplicated       int
 	Truncations                          int // counts only logs that got shorter
 	OpsCompleted, OpsUnknown             int
-	OpsRejected                          int
+	OpsRejected, OpsRetried              int
+
+	// Scheduler workload only.
+	Jobs, ProcessesStarted, TasksUnplaced int
+	WorkerCrashes, WorkerPartitions       int
 }
 
 func (s *Stats) add(o Stats) {
@@ -112,10 +116,39 @@ func (s *Stats) add(o Stats) {
 	s.OpsCompleted += o.OpsCompleted
 	s.OpsUnknown += o.OpsUnknown
 	s.OpsRejected += o.OpsRejected
+	s.OpsRetried += o.OpsRetried
+	s.Jobs += o.Jobs
+	s.ProcessesStarted += o.ProcessesStarted
+	s.TasksUnplaced += o.TasksUnplaced
+	s.WorkerCrashes += o.WorkerCrashes
+	s.WorkerPartitions += o.WorkerPartitions
 }
 
-// noClient marks the command that probes recovery, which no client issued.
-const noClient = -1
+// workload is an application on top of the replicated log, with its clients. All
+// its methods run on the simulator's only goroutine.
+type workload interface {
+	// start creates clients. The nodes are already running.
+	start()
+	// newApp returns the empty state machine of a starting node.
+	newApp(n *simNode) app
+	// probe is a harmless command that shows whether the log makes progress.
+	probe() []byte
+	// recoveryLimit is the time that settling may take once faults have stopped.
+	recoveryLimit() int64
+	// stopFaults ends the faults that the workload injects itself.
+	stopFaults()
+	// settled reports whether the workload has reached its liveness goal.
+	settled() bool
+	// verify judges the run after everything has settled.
+	verify() error
+}
+
+// app is the state machine of one node incarnation.
+type app interface {
+	node.StateMachine
+	// flushed runs after each flush of a live node.
+	flushed()
+}
 
 // World is one simulated cluster with its clients.
 type World struct {
@@ -129,12 +162,11 @@ type World struct {
 	cut       [][]bool // cut[from][to]: the directed link is down
 	quiescing bool     // the chaos phase is over
 
-	check     *checker
-	ops       []*operation
-	lastValue map[string]string // last value any client saw, for useful CAS
-	stats     Stats
-	err       error
-	trace     func(string)
+	load  workload
+	check *checker
+	stats Stats
+	err   error
+	trace func(string)
 }
 
 type simNode struct {
@@ -142,7 +174,7 @@ type simNode struct {
 	id      raft.NodeID
 	disk    disk
 	replica *node.Replica // nil while crashed
-	store   *kvStore
+	app     app
 	applied []raft.Index // commands applied by this incarnation
 	ledTerm raft.Term    // latest term this node was seen leading
 	checked checkedState // what the checker last saw of this node
@@ -157,15 +189,15 @@ type simNode struct {
 	dead     bool
 }
 
-// Run executes one seed. trace, if not nil, receives a line per event.
-func Run(seed uint64, trace func(string)) (stats Stats, err error) {
+// Run executes one seed of a workload. trace, if not nil, receives a line per
+// event.
+func Run(newLoad func(*World) workload, seed uint64, trace func(string)) (stats Stats, err error) {
 	rng := rand.New(rand.NewPCG(seed, 0))
 	w := &World{
-		opts:      randomOptions(rng),
-		rng:       rng,
-		check:     newChecker(),
-		lastValue: map[string]string{},
-		trace:     trace,
+		opts:  randomOptions(rng),
+		rng:   rng,
+		check: newChecker(),
+		trace: trace,
 	}
 	defer func() {
 		if p := recover(); p != nil {
@@ -173,6 +205,7 @@ func Run(seed uint64, trace func(string)) (stats Stats, err error) {
 		}
 	}()
 	w.tracef("options %+v", w.opts)
+	w.load = newLoad(w)
 	w.start()
 	err = w.run()
 	w.stats.Leaders = len(w.check.leaders)
@@ -190,10 +223,7 @@ func (w *World) start() {
 	for _, n := range w.nodes {
 		n.start()
 	}
-	for i := range 4 {
-		c := &client{w: w, id: i + 1, target: raft.NodeID(1 + w.rng.IntN(w.opts.Nodes))}
-		c.think()
-	}
+	w.load.start()
 	if w.opts.Crashes || w.opts.Partitions {
 		w.scheduleFault()
 	}
@@ -209,20 +239,16 @@ func (w *World) run() error {
 	// all nodes must reach the same state.
 	accepted := false
 	w.proposeUntilAccepted(&accepted)
-	recovered := func() bool { return accepted && w.converged() }
-	if err := w.runUntil(w.now+recoveryLimit, recovered); err != nil {
+	recovered := func() bool { return accepted && w.load.settled() && w.converged() }
+	limit := w.load.recoveryLimit()
+	if err := w.runUntil(w.now+limit, recovered); err != nil {
 		return err
 	}
 	if !recovered() {
 		return fmt.Errorf("liveness: no recovery within %ds after faults stopped (command accepted: %v): %s",
-			recoveryLimit/second, accepted, w.describe())
+			limit/second, accepted, w.describe())
 	}
-	for _, n := range w.nodes[1:] {
-		if !maps.Equal(n.store.data, w.nodes[0].store.data) {
-			return fmt.Errorf("nodes 1 and %d applied the same log but hold different data", n.id)
-		}
-	}
-	return w.checkLinearizable()
+	return w.load.verify()
 }
 
 func (w *World) runUntil(deadline int64, stop func() bool) error {
@@ -250,6 +276,7 @@ func (w *World) stopFaults() {
 			n.start()
 		}
 	}
+	w.load.stopFaults()
 }
 
 func (w *World) proposeUntilAccepted(accepted *bool) {
@@ -258,8 +285,7 @@ func (w *World) proposeUntilAccepted(accepted *bool) {
 	}
 	for _, n := range w.nodes {
 		if n.replica != nil && n.replica.Status().Role == raft.Leader {
-			in := kvInput{Op: noClient, Kind: opPut, Key: "final", Value: "done"}
-			w.propose(n, in.encode(), func(res node.Result) {
+			w.propose(n, w.load.probe(), func(res node.Result) {
 				if res.Err == nil {
 					*accepted = true
 				}
@@ -314,7 +340,7 @@ func (n *simNode) start() {
 	n.dead = false
 	n.flushPending = false
 	n.applied = nil
-	n.store = &kvStore{data: map[string]string{}}
+	n.app = n.w.load.newApp(n)
 	n.tick = n.w.between(tickInterval*8/10, tickInterval*12/10)
 
 	// Sometimes lose power again during recovery or soon after it. Recovery
@@ -394,6 +420,7 @@ func (n *simNode) flush() {
 		if err := checkApplied(n.replica.Status(), n.replica.Entries(), n.applied); err != nil {
 			n.w.fail(err)
 		}
+		n.app.flushed()
 	}
 }
 
@@ -472,13 +499,7 @@ func (n *simNode) Apply(e raft.Entry) any {
 		n.w.fail(err)
 	}
 	n.applied = append(n.applied, e.Index)
-	in, out := n.store.apply(e)
-	if in.Op != noClient {
-		if op := n.w.ops[in.Op]; !op.applied {
-			op.applied, op.appliedAt = true, n.w.now
-		}
-	}
-	return out
+	return n.app.Apply(e)
 }
 
 // propose hands a client request to a node. Requests to a crashed node are lost,
@@ -510,38 +531,53 @@ func (n *simNode) Send(m raft.Message) {
 	if m.Type == raft.MsgVoteResponse && !m.Reject && !w.quiescing && w.chance(w.opts.ElectionCrash) {
 		n.dead = true // after this message leaves
 	}
-	if w.cut[m.From-1][m.To-1] || (!w.quiescing && w.chance(w.opts.Drop)) {
+	w.transmit(w.cut[m.From-1][m.To-1], func() string { return messageTrace(m).String() }, func() bool {
+		n := w.nodes[m.To-1]
+		if n.replica == nil {
+			return false
+		}
+		n.input(func(r *node.Replica) { r.Step(m) })
+		return true
+	})
+}
+
+// transmit sends a message over an unreliable link: it may be lost, duplicated
+// or delayed. Messages overtake each other, and stragglers can arrive long after a
+// partition healed or a leader changed. deliver reports whether the receiver was
+// up.
+func (w *World) transmit(cut bool, describe func() string, deliver func() bool) {
+	if cut || (!w.quiescing && w.chance(w.opts.Drop)) {
 		w.stats.Dropped++
-		w.tracef("lost      %s", messageTrace(m))
+		w.tracef("lost      %s", lazy(describe))
 		return
 	}
-	w.deliverLater(m)
+	w.deliverLater(describe, deliver)
 	if !w.quiescing && w.chance(w.opts.Duplicate) {
 		w.stats.Duplicated++
-		w.deliverLater(m)
+		w.deliverLater(describe, deliver)
 	}
 }
 
-// deliverLater delivers m after a random delay. Messages overtake each other,
-// and stragglers can arrive long after a partition healed or a leader changed.
-func (w *World) deliverLater(m raft.Message) {
+func (w *World) deliverLater(describe func() string, deliver func() bool) {
 	delay := w.between(100, w.opts.MaxDelay)
 	if !w.quiescing && w.chance(w.opts.Straggle) {
 		delay = w.between(w.opts.MaxDelay, 1500*ms)
 	}
 	w.after(delay, func() {
-		n := w.nodes[m.To-1]
-		if n.replica == nil {
+		w.tracef("delivered %s", lazy(describe))
+		if deliver() {
+			w.stats.Delivered++
+		} else {
 			w.stats.Dropped++
-			return
 		}
-		w.stats.Delivered++
-		w.tracef("delivered %s", messageTrace(m))
-		n.input(func(r *node.Replica) { r.Step(m) })
 	})
 }
 
-// messageTrace formats a message only when a trace line is actually printed.
+// lazy formats a message only when a trace line is actually printed.
+type lazy func() string
+
+func (l lazy) String() string { return l() }
+
 type messageTrace raft.Message
 
 func (m messageTrace) String() string {

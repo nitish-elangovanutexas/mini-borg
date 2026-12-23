@@ -1,0 +1,13 @@
+Forget a finished execution before the control plane has recorded it.
+
+--- a/internal/agent/agent.go
++++ b/internal/agent/agent.go
+@@ -144,7 +144,7 @@
+ 	case a.incarnation == 0:
+ 		delete(a.tasks, k) // nobody is waiting for this result any more
+ 	default:
+-		e.exit = &exit
++		delete(a.tasks, k)
+ 	}
+ }
+ 
