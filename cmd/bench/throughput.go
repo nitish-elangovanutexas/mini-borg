@@ -75,7 +75,11 @@ type pretender struct {
 	ended  chan agent.Ended
 }
 
-func (p *pretender) Start(k agent.Key, _ cluster.JobSpec) { p.starts.record(k.Task.Job) }
+func (p *pretender) Start(k agent.Key, _ cluster.JobSpec, _ time.Duration) {
+	p.starts.record(k.Task.Job)
+}
+
+func (p *pretender) Extend(agent.Key, time.Duration) {}
 
 func (p *pretender) Stop(k agent.Key) {
 	go func() { p.ended <- agent.Ended{Key: k, Exit: cluster.Exit{Code: -1, Reason: "stopped"}} }()

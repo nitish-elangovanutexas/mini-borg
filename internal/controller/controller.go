@@ -9,6 +9,7 @@
 package controller
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -28,6 +29,8 @@ const (
 	// names and exit reasons.
 	maxPlacements  = 128
 	maxTaskReports = 16
+	maxRenewals    = 128
+	maxDead        = 128
 )
 
 // Propose replicates a command. It must call done once the outcome is known, but
@@ -51,6 +54,13 @@ type Controller struct {
 	// proposed holds updates that are on their way through the log, so that the
 	// next heartbeat does not propose them again.
 	proposed map[any]bool
+	// arrived holds, for workers that need it, the SentAt of the latest report that
+	// is not being recorded yet.
+	arrived  map[incarnation]time.Duration
+	renewing bool
+	// unreachable is when the wait for the end of an execution began, or the zero
+	// time if it begins with the next Step.
+	unreachable map[cluster.Execution]time.Time
 }
 
 type incarnation struct {
@@ -81,6 +91,9 @@ func (c *Controller) Step(now time.Time, st raft.Status) {
 		c.heard = map[incarnation]time.Time{}
 		c.proposed = map[any]bool{}
 		c.placing = false
+		c.arrived = map[incarnation]time.Duration{}
+		c.renewing = false
+		c.unreachable = map[cluster.Execution]time.Time{}
 	} else if stall := now.Sub(c.lastStep); stall > c.workerTimeout/2 {
 		// This process was suspended or starved. The workers may have reported all
 		// along, so do not hold the silence against them.
@@ -90,10 +103,14 @@ func (c *Controller) Step(now time.Time, st raft.Status) {
 	}
 	c.lastStep = now
 
+	c.renew()
+
 	var lost []incarnation
+	var dead []cluster.Execution
 	var plan []cluster.Placement
 	c.machine.Read(func(s *cluster.State) {
 		lost = c.silent(now, s)
+		dead = c.dead(now, s)
 		// One plan at a time. Planning again before the previous plan is applied
 		// would propose the same placements again.
 		if !c.placing {
@@ -102,6 +119,13 @@ func (c *Controller) Step(now time.Time, st raft.Status) {
 	})
 	for _, w := range lost {
 		c.proposeOnce([]any{w}, cluster.Command{Lost: &cluster.Lost{Worker: w.worker, Incarnation: w.id}})
+	}
+	for chunk := range slices.Chunk(dead, maxDead) {
+		keys := make([]any, len(chunk))
+		for i, e := range chunk {
+			keys[i] = e
+		}
+		c.proposeOnce(keys, cluster.Command{Dead: chunk})
 	}
 	if len(plan) > 0 {
 		c.placing = true
@@ -133,6 +157,55 @@ func (c *Controller) silent(now time.Time, s *cluster.State) []incarnation {
 	return lost
 }
 
+// dead returns the executions on lost workers that must have ended by now.
+//
+// The wait has to begin after the loss was committed. Seeing it in the state proves
+// that it was, but now was read before the state, and this process may have been
+// suspended in between. So the wait begins with the Step after the one that saw it.
+// A new leader begins again, because it cannot know how long others have waited.
+//
+// Time in which this machine sleeps may be missing from the wait, which only makes it
+// longer.
+func (c *Controller) dead(now time.Time, s *cluster.State) []cluster.Execution {
+	var dead []cluster.Execution
+	waiting := map[cluster.Execution]time.Time{}
+	for _, id := range s.Unreachable() {
+		job := s.Job(id.Job)
+		e := cluster.Execution{Task: id, Epoch: job.Tasks[id.Index].Epoch}
+		since, seen := c.unreachable[e]
+		if seen && since.IsZero() {
+			since = now
+		}
+		waiting[e] = since
+		if !since.IsZero() && now.Sub(since) >= job.Spec.DeadAfter() {
+			dead = append(dead, e)
+		}
+	}
+	c.unreachable = waiting
+	return dead
+}
+
+// renew records which reports have arrived. One command at a time carries those of
+// all workers, so the load on the log does not grow with their number.
+func (c *Controller) renew() {
+	if c.renewing || len(c.arrived) == 0 {
+		return
+	}
+	var command cluster.Command
+	for w, at := range c.arrived {
+		command.Renew = append(command.Renew, cluster.Renewal{Worker: w.worker, Incarnation: w.id, SentAt: at})
+	}
+	slices.SortFunc(command.Renew, func(a, b cluster.Renewal) int {
+		return cmp.Or(cmp.Compare(a.Worker, b.Worker), cmp.Compare(a.Incarnation, b.Incarnation))
+	})
+	command.Renew = command.Renew[:min(len(command.Renew), maxRenewals)]
+	for _, r := range command.Renew {
+		delete(c.arrived, incarnation{r.Worker, r.Incarnation})
+	}
+	c.renewing = true
+	c.proposeInTerm(command, func() { c.renewing = false })
+}
+
 // Heartbeat handles a worker's report. Only a leader may be given one, since only
 // it can replicate the news.
 func (c *Controller) Heartbeat(now time.Time, r cluster.WorkerReport) {
@@ -141,7 +214,13 @@ func (c *Controller) Heartbeat(now time.Time, r cluster.WorkerReport) {
 	}
 	c.heard[incarnation{r.Worker, r.Incarnation}] = now
 	var news []cluster.TaskReport
-	c.machine.Read(func(s *cluster.State) { news = s.News(r) })
+	c.machine.Read(func(s *cluster.State) {
+		news = s.News(r)
+		if s.NeedsRenewal(r.Worker, r.Incarnation) {
+			c.arrived[incarnation{r.Worker, r.Incarnation}] = r.SentAt
+		}
+	})
+	c.renew()
 
 	for chunk := range slices.Chunk(news, maxTaskReports) {
 		type update struct {

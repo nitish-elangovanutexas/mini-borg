@@ -23,9 +23,8 @@ type workerService struct {
 }
 
 func (g *workerService) Register(ctx context.Context, req *clusterpb.RegisterRequest) (*clusterpb.RegisterResponse, error) {
-	res, err := g.s.commit(ctx, cluster.Command{Register: &cluster.Registration{
-		Worker: req.GetWorker(), Capacity: wire.ToResources(req.GetCapacity()),
-	}})
+	r := wire.ToRegistration(req)
+	res, err := g.s.commit(ctx, cluster.Command{Register: &r})
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +103,7 @@ func (g *workerService) Connect(stream grpc.BidiStreamingServer[clusterpb.Worker
 
 // sameWork reports whether two answers ask for the same, whatever their versions.
 func sameWork(a, b cluster.Assignments) bool {
-	return a.Fenced == b.Fenced && slices.EqualFunc(a.Tasks, b.Tasks, func(x, y cluster.Assignment) bool {
+	return a.Fenced == b.Fenced && a.Renewed == b.Renewed && slices.EqualFunc(a.Tasks, b.Tasks, func(x, y cluster.Assignment) bool {
 		return x.Task == y.Task && x.Epoch == y.Epoch && x.Stop == y.Stop
 	})
 }

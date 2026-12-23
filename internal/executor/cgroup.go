@@ -116,8 +116,9 @@ func (g cgroup) destroy(timeout time.Duration) error {
 		if err == nil || errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		// Killed processes need a moment to disappear.
-		if !errors.Is(err, unix.EBUSY) || time.Now().After(deadline) {
+		// Killed processes need a moment to disappear. ENODEV means that a watchdog or
+		// the worker is removing the group at this moment.
+		if !errors.Is(err, unix.EBUSY) && !errors.Is(err, unix.ENODEV) || time.Now().After(deadline) {
 			return err
 		}
 		time.Sleep(pollInterval)

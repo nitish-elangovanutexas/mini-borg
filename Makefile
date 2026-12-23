@@ -58,6 +58,7 @@ bench: build ## Measure failover, task recovery and placement; leave the machine
 	bin/bench failover
 	bin/bench failover -nodes 5
 	bin/bench recovery
+	bin/bench recovery -kill-when-disconnected 5s
 	bin/bench throughput
 
 .PHONY: check

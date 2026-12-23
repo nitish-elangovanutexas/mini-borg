@@ -3,6 +3,7 @@ package cluster
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // Command is one entry of the replicated log. At most one operation is set; a
@@ -22,12 +23,27 @@ type Command struct {
 	Lost        *Lost         `json:",omitempty"`
 	Place       []Placement   `json:",omitempty"`
 	Report      *WorkerReport `json:",omitempty"`
+	Renew       []Renewal     `json:",omitempty"`
+	// Dead lists executions on lost workers whose processes must be gone by now.
+	Dead []Execution `json:",omitempty"`
 }
 
 // Registration announces a worker that runs nothing.
 type Registration struct {
 	Worker   string
 	Capacity Resources
+	Watchdog bool `json:",omitempty"` // see Worker.Watchdog
+	// Previous is the incarnation that this agent had before, or 0 if it does not
+	// know. Since the agent runs nothing now, whatever ran under it is gone. The
+	// name alone would not prove that: another machine may be using it.
+	Previous uint64 `json:",omitempty"`
+}
+
+// Renewal records that a worker's report has arrived.
+type Renewal struct {
+	Worker      string
+	Incarnation uint64
+	SentAt      time.Duration
 }
 
 // Lost declares a worker incarnation dead.

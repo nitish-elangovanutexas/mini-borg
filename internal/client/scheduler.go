@@ -98,7 +98,7 @@ func (c *Client) scheduler(id raft.NodeID) clusterpb.SchedulerClient {
 // Register implements agent.ControlPlane.
 func (c *Client) Register(ctx context.Context, r cluster.Registration) (uint64, error) {
 	var incarnation uint64
-	req := &clusterpb.RegisterRequest{Worker: r.Worker, Capacity: wire.FromResources(r.Capacity)}
+	req := wire.FromRegistration(r)
 	err := c.onLeader(ctx, func(ctx context.Context, leader raft.NodeID) error {
 		res, err := clusterpb.NewWorkerGatewayClient(c.conns[leader]).Register(ctx, req)
 		incarnation = res.GetIncarnation()

@@ -1,0 +1,15 @@
+Let every answer renew the lease, whichever node it comes from.
+
+--- a/internal/agent/agent.go
++++ b/internal/agent/agent.go
+@@ -120,8 +120,8 @@
+ 		a.fence()
+ 		return
+ 	}
+-	if as.Renewed > a.renewed {
+-		a.renewed = as.Renewed
++	if now > a.renewed {
++		a.renewed = now
+ 		for _, k := range a.keys() {
+ 			if e := a.tasks[k]; e.exit == nil && e.timeout != 0 {
+ 				a.runtime.Extend(k, a.renewed+e.timeout)

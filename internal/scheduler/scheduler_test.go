@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nitish-elangovanutexas/mini-borg/internal/cluster"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
@@ -112,4 +113,26 @@ func TestLimitAndDeadWorkers(t *testing.T) {
 		t.Errorf("plan with limit 2 = %v", got)
 	}
 	f.requirePlan("1.2->w2") // room for three in total, and none on the dead worker
+}
+
+// A request without a place must not make the planner give up on an equal one that is
+// less demanding, nor the other way around.
+func TestMortalTasksGoToWorkersWithWatchdog(t *testing.T) {
+	size := cluster.Resources{CPUMilli: 10, MemoryBytes: 10}
+	f := newFixture(t, cluster.Resources{CPUMilli: 20, MemoryBytes: 20})
+	submit := func(timeout time.Duration) {
+		session := f.apply(cluster.Command{OpenSession: true})
+		f.apply(cluster.Command{Session: session, Seq: 1, Submit: &cluster.JobSpec{
+			Name: "job", Command: []string{"x"}, Replicas: 1, Resources: size, Strategy: cluster.BestFit, DisconnectTimeout: timeout,
+		}})
+	}
+	submit(time.Second)
+	submit(0)
+	if got, want := f.plan(10), []string{"2.0->w1"}; !slices.Equal(got, want) {
+		t.Fatalf("plan = %v, want %v", got, want)
+	}
+	f.apply(cluster.Command{Register: &cluster.Registration{Worker: "w2", Capacity: size, Watchdog: true}})
+	if got, want := f.plan(10), []string{"1.0->w2"}; !slices.Equal(got, want) {
+		t.Errorf("plan = %v, want %v", got, want)
+	}
 }

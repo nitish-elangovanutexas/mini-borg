@@ -154,15 +154,18 @@ func (x *Resources) GetMemoryBytes() int64 {
 }
 
 type JobSpec struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Command       []string               `protobuf:"bytes,2,rep,name=command,proto3" json:"command,omitempty"`
-	Replicas      int32                  `protobuf:"varint,3,opt,name=replicas,proto3" json:"replicas,omitempty"`
-	Resources     *Resources             `protobuf:"bytes,4,opt,name=resources,proto3" json:"resources,omitempty"` // per task
-	Strategy      string                 `protobuf:"bytes,5,opt,name=strategy,proto3" json:"strategy,omitempty"`   // best-fit or spread
-	MaxRetries    int32                  `protobuf:"varint,6,opt,name=max_retries,json=maxRetries,proto3" json:"max_retries,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Name       string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Command    []string               `protobuf:"bytes,2,rep,name=command,proto3" json:"command,omitempty"`
+	Replicas   int32                  `protobuf:"varint,3,opt,name=replicas,proto3" json:"replicas,omitempty"`
+	Resources  *Resources             `protobuf:"bytes,4,opt,name=resources,proto3" json:"resources,omitempty"` // per task
+	Strategy   string                 `protobuf:"bytes,5,opt,name=strategy,proto3" json:"strategy,omitempty"`   // best-fit or spread
+	MaxRetries int32                  `protobuf:"varint,6,opt,name=max_retries,json=maxRetries,proto3" json:"max_retries,omitempty"`
+	// If not 0, a worker kills the tasks once it has been without contact for this
+	// long, and they are not placed again before they must be dead.
+	DisconnectTimeoutMs int64 `protobuf:"varint,7,opt,name=disconnect_timeout_ms,json=disconnectTimeoutMs,proto3" json:"disconnect_timeout_ms,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *JobSpec) Reset() {
@@ -233,6 +236,13 @@ func (x *JobSpec) GetStrategy() string {
 func (x *JobSpec) GetMaxRetries() int32 {
 	if x != nil {
 		return x.MaxRetries
+	}
+	return 0
+}
+
+func (x *JobSpec) GetDisconnectTimeoutMs() int64 {
+	if x != nil {
+		return x.DisconnectTimeoutMs
 	}
 	return 0
 }
@@ -441,6 +451,7 @@ type Exit struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Code          int32                  `protobuf:"varint,1,opt,name=code,proto3" json:"code,omitempty"`
 	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	Disconnected  bool                   `protobuf:"varint,3,opt,name=disconnected,proto3" json:"disconnected,omitempty"` // killed because of the disconnect timeout
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -487,6 +498,13 @@ func (x *Exit) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *Exit) GetDisconnected() bool {
+	if x != nil {
+		return x.Disconnected
+	}
+	return false
 }
 
 type Task struct {
@@ -977,6 +995,8 @@ type RegisterRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Worker        string                 `protobuf:"bytes,1,opt,name=worker,proto3" json:"worker,omitempty"`
 	Capacity      *Resources             `protobuf:"bytes,2,opt,name=capacity,proto3" json:"capacity,omitempty"`
+	Watchdog      bool                   `protobuf:"varint,3,opt,name=watchdog,proto3" json:"watchdog,omitempty"` // can kill tasks that have a disconnect timeout
+	Previous      uint64                 `protobuf:"varint,4,opt,name=previous,proto3" json:"previous,omitempty"` // the agent's previous incarnation, or 0
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1023,6 +1043,20 @@ func (x *RegisterRequest) GetCapacity() *Resources {
 		return x.Capacity
 	}
 	return nil
+}
+
+func (x *RegisterRequest) GetWatchdog() bool {
+	if x != nil {
+		return x.Watchdog
+	}
+	return false
+}
+
+func (x *RegisterRequest) GetPrevious() uint64 {
+	if x != nil {
+		return x.Previous
+	}
+	return 0
 }
 
 type RegisterResponse struct {
@@ -1186,6 +1220,7 @@ type WorkerReport struct {
 	Worker        string                 `protobuf:"bytes,1,opt,name=worker,proto3" json:"worker,omitempty"`
 	Incarnation   uint64                 `protobuf:"varint,2,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
 	Tasks         []*TaskReport          `protobuf:"bytes,3,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	SentAtNs      int64                  `protobuf:"varint,4,opt,name=sent_at_ns,json=sentAtNs,proto3" json:"sent_at_ns,omitempty"` // on the worker's clock; opaque to the control plane
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1239,6 +1274,13 @@ func (x *WorkerReport) GetTasks() []*TaskReport {
 		return x.Tasks
 	}
 	return nil
+}
+
+func (x *WorkerReport) GetSentAtNs() int64 {
+	if x != nil {
+		return x.SentAtNs
+	}
+	return 0
 }
 
 type Assignment struct {
@@ -1310,12 +1352,15 @@ func (x *Assignment) GetSpec() *JobSpec {
 }
 
 type Assignments struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Worker        string                 `protobuf:"bytes,1,opt,name=worker,proto3" json:"worker,omitempty"`
-	Incarnation   uint64                 `protobuf:"varint,2,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	Version       uint64                 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
-	Fenced        bool                   `protobuf:"varint,4,opt,name=fenced,proto3" json:"fenced,omitempty"`
-	Tasks         []*Assignment          `protobuf:"bytes,5,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Worker      string                 `protobuf:"bytes,1,opt,name=worker,proto3" json:"worker,omitempty"`
+	Incarnation uint64                 `protobuf:"varint,2,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	Version     uint64                 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
+	Fenced      bool                   `protobuf:"varint,4,opt,name=fenced,proto3" json:"fenced,omitempty"`
+	Tasks       []*Assignment          `protobuf:"bytes,5,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	// sent_at_ns of a report whose arrival is committed. Disconnect timeouts count
+	// from it.
+	RenewedNs     int64 `protobuf:"varint,6,opt,name=renewed_ns,json=renewedNs,proto3" json:"renewed_ns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1385,6 +1430,13 @@ func (x *Assignments) GetTasks() []*Assignment {
 	return nil
 }
 
+func (x *Assignments) GetRenewedNs() int64 {
+	if x != nil {
+		return x.RenewedNs
+	}
+	return 0
+}
+
 var File_proto_clusterpb_cluster_proto protoreflect.FileDescriptor
 
 const file_proto_clusterpb_cluster_proto_rawDesc = "" +
@@ -1395,7 +1447,7 @@ const file_proto_clusterpb_cluster_proto_rawDesc = "" +
 	"\asession\x18\x01 \x01(\x04R\asession\"K\n" +
 	"\tResources\x12\x1b\n" +
 	"\tcpu_milli\x18\x01 \x01(\x03R\bcpuMilli\x12!\n" +
-	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\"\xce\x01\n" +
+	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\"\x82\x02\n" +
 	"\aJobSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\acommand\x18\x02 \x03(\tR\acommand\x12\x1a\n" +
@@ -1403,7 +1455,8 @@ const file_proto_clusterpb_cluster_proto_rawDesc = "" +
 	"\tresources\x18\x04 \x01(\v2\x1e.miniborg.cluster.v1.ResourcesR\tresources\x12\x1a\n" +
 	"\bstrategy\x18\x05 \x01(\tR\bstrategy\x12\x1f\n" +
 	"\vmax_retries\x18\x06 \x01(\x05R\n" +
-	"maxRetries\"m\n" +
+	"maxRetries\x122\n" +
+	"\x15disconnect_timeout_ms\x18\a \x01(\x03R\x13disconnectTimeoutMs\"m\n" +
 	"\rSubmitRequest\x12\x18\n" +
 	"\asession\x18\x01 \x01(\x04R\asession\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x120\n" +
@@ -1414,10 +1467,11 @@ const file_proto_clusterpb_cluster_proto_rawDesc = "" +
 	"\asession\x18\x01 \x01(\x04R\asession\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x10\n" +
 	"\x03job\x18\x03 \x01(\x04R\x03job\"\x0e\n" +
-	"\fStopResponse\"2\n" +
+	"\fStopResponse\"V\n" +
 	"\x04Exit\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\x05R\x04code\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xb2\x01\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\"\n" +
+	"\fdisconnected\x18\x03 \x01(\bR\fdisconnected\"\xb2\x01\n" +
 	"\x04Task\x12\x14\n" +
 	"\x05state\x18\x01 \x01(\tR\x05state\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x16\n" +
@@ -1446,10 +1500,12 @@ const file_proto_clusterpb_cluster_proto_rawDesc = "" +
 	"\x04free\x18\x05 \x01(\v2\x1e.miniborg.cluster.v1.ResourcesR\x04free\x12\x14\n" +
 	"\x05tasks\x18\x06 \x01(\x05R\x05tasks\"L\n" +
 	"\x13ListWorkersResponse\x125\n" +
-	"\aworkers\x18\x01 \x03(\v2\x1b.miniborg.cluster.v1.WorkerR\aworkers\"e\n" +
+	"\aworkers\x18\x01 \x03(\v2\x1b.miniborg.cluster.v1.WorkerR\aworkers\"\x9d\x01\n" +
 	"\x0fRegisterRequest\x12\x16\n" +
 	"\x06worker\x18\x01 \x01(\tR\x06worker\x12:\n" +
-	"\bcapacity\x18\x02 \x01(\v2\x1e.miniborg.cluster.v1.ResourcesR\bcapacity\"4\n" +
+	"\bcapacity\x18\x02 \x01(\v2\x1e.miniborg.cluster.v1.ResourcesR\bcapacity\x12\x1a\n" +
+	"\bwatchdog\x18\x03 \x01(\bR\bwatchdog\x12\x1a\n" +
+	"\bprevious\x18\x04 \x01(\x04R\bprevious\"4\n" +
 	"\x10RegisterResponse\x12 \n" +
 	"\vincarnation\x18\x01 \x01(\x04R\vincarnation\"0\n" +
 	"\x06TaskID\x12\x10\n" +
@@ -1459,23 +1515,27 @@ const file_proto_clusterpb_cluster_proto_rawDesc = "" +
 	"TaskReport\x12/\n" +
 	"\x04task\x18\x01 \x01(\v2\x1b.miniborg.cluster.v1.TaskIDR\x04task\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12-\n" +
-	"\x04exit\x18\x03 \x01(\v2\x19.miniborg.cluster.v1.ExitR\x04exit\"\x7f\n" +
+	"\x04exit\x18\x03 \x01(\v2\x19.miniborg.cluster.v1.ExitR\x04exit\"\x9d\x01\n" +
 	"\fWorkerReport\x12\x16\n" +
 	"\x06worker\x18\x01 \x01(\tR\x06worker\x12 \n" +
 	"\vincarnation\x18\x02 \x01(\x04R\vincarnation\x125\n" +
-	"\x05tasks\x18\x03 \x03(\v2\x1f.miniborg.cluster.v1.TaskReportR\x05tasks\"\x99\x01\n" +
+	"\x05tasks\x18\x03 \x03(\v2\x1f.miniborg.cluster.v1.TaskReportR\x05tasks\x12\x1c\n" +
+	"\n" +
+	"sent_at_ns\x18\x04 \x01(\x03R\bsentAtNs\"\x99\x01\n" +
 	"\n" +
 	"Assignment\x12/\n" +
 	"\x04task\x18\x01 \x01(\v2\x1b.miniborg.cluster.v1.TaskIDR\x04task\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x12\n" +
 	"\x04stop\x18\x03 \x01(\bR\x04stop\x120\n" +
-	"\x04spec\x18\x04 \x01(\v2\x1c.miniborg.cluster.v1.JobSpecR\x04spec\"\xb0\x01\n" +
+	"\x04spec\x18\x04 \x01(\v2\x1c.miniborg.cluster.v1.JobSpecR\x04spec\"\xcf\x01\n" +
 	"\vAssignments\x12\x16\n" +
 	"\x06worker\x18\x01 \x01(\tR\x06worker\x12 \n" +
 	"\vincarnation\x18\x02 \x01(\x04R\vincarnation\x12\x18\n" +
 	"\aversion\x18\x03 \x01(\x04R\aversion\x12\x16\n" +
 	"\x06fenced\x18\x04 \x01(\bR\x06fenced\x125\n" +
-	"\x05tasks\x18\x05 \x03(\v2\x1f.miniborg.cluster.v1.AssignmentR\x05tasks2\x9b\x04\n" +
+	"\x05tasks\x18\x05 \x03(\v2\x1f.miniborg.cluster.v1.AssignmentR\x05tasks\x12\x1d\n" +
+	"\n" +
+	"renewed_ns\x18\x06 \x01(\x03R\trenewedNs2\x9b\x04\n" +
 	"\tScheduler\x12`\n" +
 	"\vOpenSession\x12'.miniborg.cluster.v1.OpenSessionRequest\x1a(.miniborg.cluster.v1.OpenSessionResponse\x12Q\n" +
 	"\x06Submit\x12\".miniborg.cluster.v1.SubmitRequest\x1a#.miniborg.cluster.v1.SubmitResponse\x12K\n" +

@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	workerTimeout  = 1 * second
 	heartbeatEvery = 200 * ms
 	stepEvery      = 100 * ms
 	userTimeout    = 700 * ms
@@ -31,6 +30,14 @@ type clusterWorkload struct {
 	users   []*user
 	// workerFaults enables crashes of workers and of their links.
 	workerFaults bool
+	// racks replaces partitions between nodes by a rack that is cut off for seconds:
+	// a node, often the leader, together with some of the workers.
+	racks bool
+	// workerTimeout is the control plane's. The shorter it is, the more of a lost
+	// worker's lease is left.
+	workerTimeout int64
+	// mortal is the share of jobs with a DisconnectTimeout.
+	mortal float64
 
 	// truth applies every committed command once, as soon as any node does. The
 	// invariants are checked against it.
@@ -57,15 +64,27 @@ type assignment struct {
 }
 
 func newClusterWorkload(w *World) workload {
+	racks := w.rng.IntN(4) == 0
+	if racks {
+		// Nothing else goes wrong with nodes and links. Every change of leader starts the
+		// wait for the death of a task again, and shorter faults end before that wait.
+		w.opts.Partitions, w.opts.Crashes, w.opts.Churn, w.opts.ElectionCrash = false, false, 0, 0
+		w.opts.Chaos *= 2
+	}
 	return &clusterWorkload{
 		w:            w,
-		workerFaults: w.rng.IntN(4) != 0,
-		truth:        cluster.NewMachine(),
-		assigned:     map[agent.Key]assignment{},
-		processes:    map[agent.Key]*process{},
-		work:         map[string]workerView{},
-		submitted:    map[string]cluster.JobID{},
-		unsure:       true,
+		racks:        racks,
+		workerFaults: racks || w.rng.IntN(4) != 0,
+
+		workerTimeout: []int64{500 * ms, second}[w.rng.IntN(2)],
+		mortal:        []float64{0, 0.3, 1}[w.rng.IntN(3)],
+
+		truth:     cluster.NewMachine(),
+		assigned:  map[agent.Key]assignment{},
+		processes: map[agent.Key]*process{},
+		work:      map[string]workerView{},
+		submitted: map[string]cluster.JobID{},
+		unsure:    true,
 	}
 }
 
@@ -78,6 +97,10 @@ func (l *clusterWorkload) start() {
 			cutTo:     make([]bool, l.w.opts.Nodes),
 			cutFrom:   make([]bool, l.w.opts.Nodes),
 			processes: map[agent.Key]*process{},
+			watchdog:  l.w.rng.IntN(4) != 0,
+
+			clockOffset: time.Duration(1+l.w.rng.Int64N(1000)) * time.Second,
+			clockRate:   []float64{1 / 1.01, 1, 1.01}[l.w.rng.IntN(3)],
 		}
 		l.workers = append(l.workers, sw)
 		sw.start()
@@ -87,7 +110,10 @@ func (l *clusterWorkload) start() {
 		l.users = append(l.users, u)
 		u.think()
 	}
-	if l.workerFaults {
+	switch {
+	case l.racks:
+		l.scheduleRackFault()
+	case l.workerFaults:
 		l.scheduleFault()
 	}
 }
@@ -109,6 +135,7 @@ func (l *clusterWorkload) stopFaults() {
 	for _, sw := range l.workers {
 		clear(sw.cutTo)
 		clear(sw.cutFrom)
+		sw.hung = false
 		if sw.agent == nil && !sw.gone {
 			sw.start()
 		}
@@ -128,8 +155,14 @@ type clusterApp struct {
 
 func (l *clusterWorkload) newApp(n *simNode) app {
 	a := &clusterApp{l: l, n: n, machine: cluster.NewMachine()}
-	a.controller = controller.New(a.machine, time.Duration(workerTimeout)*time.Microsecond,
+	a.controller = controller.New(a.machine, time.Duration(l.workerTimeout)*time.Microsecond,
 		func(c cluster.Command, done func()) {
+			if len(c.Renew) > 0 && l.w.quiescing && l.settled() {
+				// Leases are renewed forever, but a run ends when all nodes have applied
+				// the same log. Without renewals that takes less time than a lease lasts.
+				done()
+				return
+			}
 			l.w.propose(n, c.Encode(), func(node.Result) { done() })
 		})
 	incarnation := n.incarnation
@@ -178,7 +211,18 @@ func (l *clusterWorkload) onCommit(e raft.Entry) {
 	if uint64(e.Index) <= version {
 		return
 	}
+	unreachable := func() (n int) {
+		l.truth.Read(func(s *cluster.State) { n = len(s.Unreachable()) })
+		return n
+	}
+	before := unreachable()
 	l.truth.Apply(e)
+	switch after := unreachable(); {
+	case after > before:
+		l.w.stats.Unreachable += after - before
+	case bytes.Contains(e.Data, []byte(`"Dead"`)):
+		l.w.stats.DeadAfterWait += before - after
+	}
 	l.unsure = true
 	l.truth.Read(func(s *cluster.State) {
 		if err := l.checkState(s); err != nil {
@@ -231,7 +275,7 @@ func (l *clusterWorkload) checkState(s *cluster.State) error {
 			return fmt.Errorf("overcommit: tasks on %s need %+v of %+v", w.Name, used[w.Name], w.Capacity)
 		}
 	}
-	return nil
+	return l.checkMortal(s)
 }
 
 // settled reports whether every request was answered and every task has either
@@ -265,11 +309,14 @@ func (l *clusterWorkload) checkSettled() bool {
 		}
 		for _, job := range s.Jobs() {
 			service := job.Spec.Command[0] == cmdServe && !job.StopRequested
-			for _, t := range job.Tasks {
+			for i, t := range job.Tasks {
 				switch {
 				case t.State.Final():
 				case t.State == cluster.Running && service:
-				case t.State == cluster.Pending && !fitsAnywhere(s, job.Spec.Resources):
+					// It may just have been killed, which will be reported.
+					p := l.processes[agent.Key{Task: cluster.TaskID{Job: job.ID, Index: i}, Epoch: t.Epoch}]
+					ok = ok && (p.deadline == 0 || p.exit == nil)
+				case t.State == cluster.Pending && !fitsAnywhere(s, job.Spec):
 				default:
 					ok = false
 				}
@@ -279,9 +326,9 @@ func (l *clusterWorkload) checkSettled() bool {
 	return ok
 }
 
-func fitsAnywhere(s *cluster.State, need cluster.Resources) bool {
+func fitsAnywhere(s *cluster.State, spec cluster.JobSpec) bool {
 	for _, w := range s.Workers() {
-		if w.Alive && need.Fits(w.Free()) {
+		if w.Alive && w.Accepts(spec, w.Free()) {
 			return true
 		}
 	}
@@ -482,15 +529,24 @@ func (w *World) leaderHint() *simNode {
 // The commands that simulated processes understand.
 const (
 	cmdWork  = "work"  // ends well after a while
+	cmdSlow  = "slow"  // ends well after some seconds
 	cmdFlaky = "flaky" // ends after a while, often with an error
 	cmdServe = "serve" // runs until it is stopped
 )
 
 func (l *clusterWorkload) randomSpec(name string) cluster.JobSpec {
 	rng := l.w.rng
+	command := []string{cmdWork, cmdWork, cmdWork, cmdFlaky, cmdServe}[rng.IntN(5)]
+	var disconnect time.Duration
+	if l.w.chance(l.mortal) {
+		disconnect = time.Second + time.Duration(rng.Int64N(1000))*time.Millisecond
+		if rng.IntN(2) == 0 {
+			command = cmdSlow // most others end before their deadline
+		}
+	}
 	return cluster.JobSpec{
 		Name:     name,
-		Command:  []string{[]string{cmdWork, cmdWork, cmdWork, cmdFlaky, cmdServe}[rng.IntN(5)]},
+		Command:  []string{command},
 		Replicas: 1 + rng.IntN(4),
 		Resources: cluster.Resources{
 			CPUMilli:    250 * (1 + rng.Int64N(6)),
@@ -498,5 +554,7 @@ func (l *clusterWorkload) randomSpec(name string) cluster.JobSpec {
 		},
 		Strategy:   []cluster.Strategy{cluster.BestFit, cluster.Spread}[rng.IntN(2)],
 		MaxRetries: rng.IntN(3),
+
+		DisconnectTimeout: disconnect,
 	}
 }

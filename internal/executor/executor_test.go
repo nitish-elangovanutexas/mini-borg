@@ -79,12 +79,12 @@ func TestExitsAndOutput(t *testing.T) {
 		"exit 3":                 {Code: 3},
 		"kill -9 $$":             {Code: -1, Reason: "killed by SIGKILL"},
 	} {
-		e.Start(testKey, shell(script))
+		e.Start(testKey, shell(script), 0)
 		if got := waitEnd(t, e); got != want {
 			t.Errorf("%q: exit = %+v, want %+v", script, got, want)
 		}
 	}
-	e.Start(testKey, shell("echo out; echo err >&2; echo $"+taskVariable))
+	e.Start(testKey, shell("echo out; echo err >&2; echo $"+taskVariable), 0)
 	waitEnd(t, e)
 	for file, want := range map[string]string{"stdout": "out\n7.1.2\n", "stderr": "err\n"} {
 		if got, err := os.ReadFile(filepath.Join(e.TaskDir(testKey), file)); err != nil || string(got) != want {
@@ -96,7 +96,7 @@ func TestExitsAndOutput(t *testing.T) {
 func TestCommandThatCannotStart(t *testing.T) {
 	t.Parallel()
 	e := newExecutor(t, t.TempDir())
-	e.Start(testKey, cluster.JobSpec{Command: []string{"/no/such/program"}})
+	e.Start(testKey, cluster.JobSpec{Command: []string{"/no/such/program"}}, 0)
 	if got := waitEnd(t, e); got.OK() || !strings.Contains(got.Reason, "no such file") {
 		t.Errorf("exit = %+v", got)
 	}
@@ -105,7 +105,7 @@ func TestCommandThatCannotStart(t *testing.T) {
 func TestStopIsGracefulFirst(t *testing.T) {
 	t.Parallel()
 	e := newExecutor(t, t.TempDir())
-	e.Start(testKey, shell("trap 'exit 5' TERM; echo $$; while :; do sleep 0.01; done"))
+	e.Start(testKey, shell("trap 'exit 5' TERM; echo $$; while :; do sleep 0.01; done"), 0)
 	waitPID(t, e)
 	e.Stop(testKey)
 	e.Stop(testKey)
@@ -117,7 +117,7 @@ func TestStopIsGracefulFirst(t *testing.T) {
 func TestStopKillsWhatIgnoresIt(t *testing.T) {
 	t.Parallel()
 	e := newExecutor(t, t.TempDir())
-	e.Start(testKey, shell("trap '' TERM; echo $$; while :; do sleep 0.01; done"))
+	e.Start(testKey, shell("trap '' TERM; echo $$; while :; do sleep 0.01; done"), 0)
 	pid := waitPID(t, e)
 	begin := time.Now()
 	e.Stop(testKey)
@@ -136,7 +136,7 @@ func TestStopKillsWhatIgnoresIt(t *testing.T) {
 func TestChildrenDoNotOutliveTheTask(t *testing.T) {
 	t.Parallel()
 	e := newExecutor(t, t.TempDir())
-	e.Start(testKey, shell("sleep 1000 & echo $!; exit 0"))
+	e.Start(testKey, shell("sleep 1000 & echo $!; exit 0"), 0)
 	if got := waitEnd(t, e); !got.OK() {
 		t.Errorf("exit = %+v", got)
 	}

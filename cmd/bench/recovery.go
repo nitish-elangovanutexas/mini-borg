@@ -18,7 +18,7 @@ const recoveryWorkers = 3
 // recovery kills a worker again and again, and measures the time until the control
 // plane knows that its task runs on another one. Workers run real processes in
 // cgroups. The killed worker is then restarted, and the next trial uses a new job.
-func recovery(c *testbed, trials int) error {
+func recovery(c *testbed, trials int, disconnectTimeout time.Duration) error {
 	for i := range recoveryWorkers {
 		if err := c.startWorker(fmt.Sprintf("w%d", i+1)); err != nil {
 			return err
@@ -32,14 +32,14 @@ func recovery(c *testbed, trials int) error {
 	}
 	var placed, running []time.Duration
 	for i := range trials {
-		p, r, err := killWorker(ctx, c, session)
+		p, r, err := killWorker(ctx, c, session, disconnectTimeout)
 		if err != nil {
 			return fmt.Errorf("trial %d: %w", i+1, err)
 		}
 		placed, running = append(placed, p), append(running, r)
 	}
-	printHeader(fmt.Sprintf("%d nodes, %d workers, %d worker kills, worker timeout %v, heartbeats every %v: ms after SIGKILL",
-		len(c.client.IDs()), recoveryWorkers, trials, controller.DefaultWorkerTimeout, agent.DefaultHeartbeat))
+	printHeader(fmt.Sprintf("%d nodes, %d workers, %d worker kills, worker timeout %v, heartbeats every %v, disconnect timeout %v: ms after SIGKILL",
+		len(c.client.IDs()), recoveryWorkers, trials, controller.DefaultWorkerTimeout, agent.DefaultHeartbeat, disconnectTimeout))
 	printRow("task placed elsewhere", placed)
 	printRow("task runs again", running)
 	return nil
@@ -51,7 +51,7 @@ func (c *testbed) startWorker(name string) error {
 }
 
 // killWorker is one trial.
-func killWorker(ctx context.Context, c *testbed, session *client.Session) (placed, running time.Duration, err error) {
+func killWorker(ctx context.Context, c *testbed, session *client.Session, disconnectTimeout time.Duration) (placed, running time.Duration, err error) {
 	ctx, cancel := context.WithTimeout(ctx, trialTimeout)
 	defer cancel()
 	if err := waitFor(ctx, func() (bool, error) {
@@ -68,7 +68,8 @@ func killWorker(ctx context.Context, c *testbed, session *client.Session) (place
 	}
 	id, err := session.Submit(ctx, cluster.JobSpec{
 		Name: "victim", Command: []string{"sleep", "100000"}, Replicas: 1, Strategy: cluster.Spread,
-		Resources: cluster.Resources{CPUMilli: 1000, MemoryBytes: 64 << 20},
+		Resources:         cluster.Resources{CPUMilli: 1000, MemoryBytes: 64 << 20},
+		DisconnectTimeout: disconnectTimeout,
 	})
 	if err != nil {
 		return 0, 0, err

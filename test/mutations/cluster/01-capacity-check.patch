@@ -2,12 +2,12 @@ Trust the leader that a placement fits.
 
 --- a/internal/cluster/state.go
 +++ b/internal/cluster/state.go
-@@ -241,7 +241,7 @@
+@@ -324,7 +324,7 @@
  		return
  	}
  	job := s.jobs[p.Task.Job]
--	if !job.Spec.Resources.Fits(w.Free()) {
-+	if false {
+-	if !w.Accepts(job.Spec, w.Free()) {
++	if !w.Accepts(job.Spec, w.Capacity) {
  		return
  	}
  	s.pending = slices.Delete(s.pending, at, at+1)

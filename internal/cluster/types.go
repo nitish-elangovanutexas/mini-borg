@@ -15,6 +15,7 @@ package cluster
 import (
 	"fmt"
 	"slices"
+	"time"
 )
 
 // Limits on user input. They keep commands within node.MaxCommandSize and one
@@ -24,6 +25,30 @@ const (
 	maxNameBytes = 100
 	// MaxReasonBytes bounds Exit.Reason. Workers must cut longer ones.
 	MaxReasonBytes = 200
+)
+
+// A job may ask that its tasks die when their worker loses contact with the control
+// plane; see JobSpec.DisconnectTimeout. The control plane then waits until the old
+// process must be dead before it places the task again. It cannot see that death, so
+// it has to assume that
+//
+//   - clocks run at about the same rate (maxClockDrift). They need not agree on the time.
+//   - a worker kills in time (KillMargin). That fails if the whole machine sleeps, or
+//     is paused like a virtual machine, and goes on after the deadline.
+//   - the agent and the watchdog of a task are not both killed while the task survives.
+//
+// Nothing is assumed about messages or about who leads.
+const (
+	// maxClockDrift limits how much more one clock measures than another over the same
+	// time, as a divisor: 1/100. Quartz clocks stay below 1/10000, and NTP corrects by
+	// at most 1/2000.
+	maxClockDrift = 100
+	// KillMargin is the longest time from the end of the timeout on the worker until
+	// the last process of the task is gone. It includes waking up the watchdog.
+	KillMargin = 2 * time.Second
+
+	minDisconnectTimeout = time.Second
+	maxDisconnectTimeout = 24 * time.Hour
 )
 
 // Resources is an amount of CPU and memory.
@@ -68,6 +93,21 @@ type JobSpec struct {
 	// MaxRetries is how often each task may be run again after it failed by
 	// itself. Losing a worker does not count.
 	MaxRetries int
+	// DisconnectTimeout, if not 0, makes the worker kill a task once it has had no
+	// contact with the control plane for this long. In return, a task is never
+	// placed again while its old process may still be running. Without it, a lost
+	// worker's tasks are placed again at once and may run twice for a while.
+	DisconnectTimeout time.Duration `json:",omitempty"`
+}
+
+// KilledOnDisconnect reports whether DisconnectTimeout is in use.
+func (s JobSpec) KilledOnDisconnect() bool { return s.DisconnectTimeout != 0 }
+
+// DeadAfter returns how long to wait, after the worker was committed as lost, until
+// its process must be dead. Every lease of the worker began before that commit; see
+// State.renew.
+func (s JobSpec) DeadAfter() time.Duration {
+	return s.DisconnectTimeout + s.DisconnectTimeout/maxClockDrift + KillMargin
 }
 
 // Validate checks a spec. It runs before a job is proposed and again when it is
@@ -86,6 +126,8 @@ func (s JobSpec) Validate() error {
 		return fmt.Errorf("unknown strategy %q", s.Strategy)
 	case s.MaxRetries < 0:
 		return fmt.Errorf("retries must not be negative")
+	case s.KilledOnDisconnect() && (s.DisconnectTimeout < minDisconnectTimeout || s.DisconnectTimeout > maxDisconnectTimeout):
+		return fmt.Errorf("disconnect timeout must be 0 or between %v and %v", minDisconnectTimeout, maxDisconnectTimeout)
 	}
 	return nil
 }
@@ -129,7 +171,13 @@ func (t TaskID) Compare(o TaskID) int {
 	}
 }
 
-// TaskState is the state of a task. The first three are live, the others final.
+// Execution identifies one assignment of a task.
+type Execution struct {
+	Task  TaskID
+	Epoch uint64
+}
+
+// TaskState is the state of a task. The first four are live, the others final.
 type TaskState string
 
 const (
@@ -138,6 +186,9 @@ const (
 	// Assigned tasks hold resources on a worker that has not confirmed them yet.
 	Assigned TaskState = "assigned"
 	Running  TaskState = "running"
+	// Unreachable tasks were on a worker that is lost, and may still run there. They
+	// wait until that is impossible. Only jobs with a DisconnectTimeout use this.
+	Unreachable TaskState = "unreachable"
 
 	Succeeded TaskState = "succeeded"
 	Failed    TaskState = "failed"
@@ -156,10 +207,13 @@ type Exit struct {
 	// Reason explains exits that the code alone does not, such as a signal or a
 	// command that could not be started.
 	Reason string `json:",omitempty"`
+	// Disconnected means that the worker killed the task because of its
+	// DisconnectTimeout. That is not a failure of the task.
+	Disconnected bool `json:",omitempty"`
 }
 
 // OK reports success.
-func (e Exit) OK() bool { return e.Code == 0 && e.Reason == "" }
+func (e Exit) OK() bool { return e.Code == 0 && e.Reason == "" && !e.Disconnected }
 
 // Task is one replica of a job.
 type Task struct {
@@ -172,7 +226,7 @@ type Task struct {
 	Worker      string `json:",omitempty"`
 	Incarnation uint64 `json:",omitempty"`
 	Failures    int    `json:",omitempty"` // exits with an error
-	Lost        int    `json:",omitempty"` // assignments lost with their worker
+	Lost        int    `json:",omitempty"` // assignments lost with their worker or its connection
 	LastExit    *Exit  `json:",omitempty"`
 }
 
@@ -228,6 +282,11 @@ type Worker struct {
 	// known to be gone.
 	Incarnation uint64
 	Alive       bool
+	// Watchdog says that the worker can kill tasks when it is cut off. It does not
+	// get jobs with a DisconnectTimeout otherwise.
+	Watchdog bool `json:",omitempty"`
+	// Renewed is the SentAt of the latest report whose arrival is committed.
+	Renewed time.Duration `json:",omitempty"`
 
 	used  Resources // sum over tasks
 	tasks map[TaskID]struct{}
@@ -238,6 +297,12 @@ type Worker struct {
 
 // Free returns the resources that are not promised to a task.
 func (w *Worker) Free() Resources { return w.Capacity.Sub(w.used) }
+
+// Accepts reports whether the worker, if it is alive, is able and has room to run a
+// task of a job when it has the given resources left.
+func (w *Worker) Accepts(spec JobSpec, free Resources) bool {
+	return spec.Resources.Fits(free) && (w.Watchdog || !spec.KilledOnDisconnect())
+}
 
 // Tasks returns the tasks placed here, oldest first.
 func (w *Worker) Tasks() []TaskID { return sortedKeys(w.tasks, TaskID.Compare) }
@@ -262,7 +327,10 @@ type TaskReport struct {
 type WorkerReport struct {
 	Worker      string
 	Incarnation uint64
-	Tasks       []TaskReport
+	// SentAt is a time on the worker's own clock, taken before the report was sent.
+	// The control plane only hands it back; see Assignments.Renewed.
+	SentAt time.Duration `json:"-"`
+	Tasks  []TaskReport
 }
 
 // Assignment tells a worker what to do about one task.
@@ -286,5 +354,8 @@ type Assignments struct {
 	// Fenced means that this incarnation is no longer valid: its tasks were
 	// given to others. The worker must stop everything and register again.
 	Fenced bool
-	Tasks  []Assignment
+	// Renewed is the SentAt of a report that reached the control plane while this
+	// incarnation was valid. The worker counts disconnect timeouts from it.
+	Renewed time.Duration
+	Tasks   []Assignment
 }

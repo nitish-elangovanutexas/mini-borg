@@ -33,8 +33,6 @@ const (
 	ms     = int64(1000)
 	second = 1000 * ms
 
-	chaosDuration = 8 * second
-
 	tickInterval   = 10 * ms
 	electionTicks  = 20
 	heartbeatTicks = 5
@@ -45,7 +43,8 @@ const (
 // gets far enough to reach deep states.
 type Options struct {
 	Nodes         int
-	MaxEntries    int // per append message
+	Chaos         int64 // length of the chaos phase
+	MaxEntries    int   // per append message
 	Drop          float64
 	Duplicate     float64
 	MaxDelay      int64 // usual one-way delay bound
@@ -78,6 +77,7 @@ func randomOptions(rng *rand.Rand) Options {
 	}
 	return Options{
 		Nodes:         3 + 2*rng.IntN(2),
+		Chaos:         8 * second,
 		MaxEntries:    []int{1, 1, 2, 8, 64}[rng.IntN(5)],
 		Drop:          maybe(0.6, 0.25),
 		Duplicate:     maybe(0.6, 0.25),
@@ -112,6 +112,12 @@ type Stats struct {
 	// Scheduler workload only.
 	Jobs, ProcessesStarted, TasksUnplaced int
 	WorkerCrashes, WorkerPartitions       int
+	WorkerHangs, RackPartitions           int
+	// Processes of jobs with a DisconnectTimeout, and how many reached it.
+	MortalStarted, DisconnectKills int
+	// How many of them were on a worker that was lost, and for how many the control
+	// plane waited until they had to be dead.
+	Unreachable, DeadAfterWait int
 }
 
 func (s *Stats) add(o Stats) {
@@ -140,6 +146,12 @@ func (s *Stats) add(o Stats) {
 	s.TasksUnplaced += o.TasksUnplaced
 	s.WorkerCrashes += o.WorkerCrashes
 	s.WorkerPartitions += o.WorkerPartitions
+	s.WorkerHangs += o.WorkerHangs
+	s.RackPartitions += o.RackPartitions
+	s.MortalStarted += o.MortalStarted
+	s.DisconnectKills += o.DisconnectKills
+	s.Unreachable += o.Unreachable
+	s.DeadAfterWait += o.DeadAfterWait
 }
 
 // workload is an application on top of the replicated log, with its clients. All
@@ -252,7 +264,7 @@ func (w *World) start() {
 }
 
 func (w *World) run() error {
-	if err := w.runUntil(chaosDuration, func() bool { return false }); err != nil {
+	if err := w.runUntil(w.opts.Chaos, func() bool { return false }); err != nil {
 		return err
 	}
 	w.stopFaults()

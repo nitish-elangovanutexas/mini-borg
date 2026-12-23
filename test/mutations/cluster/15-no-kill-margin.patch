@@ -1,0 +1,13 @@
+Wait only for the timeout, not for clock drift and the kill itself.
+
+--- a/internal/cluster/types.go
++++ b/internal/cluster/types.go
+@@ -101,7 +101,7 @@
+ // its process must be dead. Every lease of the worker began before that commit; see
+ // State.renew.
+ func (s JobSpec) DeadAfter() time.Duration {
+-	return s.DisconnectTimeout + s.DisconnectTimeout/maxClockDrift + KillMargin
++	return s.DisconnectTimeout
+ }
+ 
+ // Validate checks a spec. It runs before a job is proposed and again when it is

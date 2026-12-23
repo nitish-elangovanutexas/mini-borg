@@ -1,0 +1,13 @@
+Start a task although the lease has ended.
+
+--- a/internal/agent/agent.go
++++ b/internal/agent/agent.go
+@@ -141,7 +141,7 @@
+ 			deadline := time.Duration(0)
+ 			if t.Spec.KilledOnDisconnect() {
+ 				deadline = a.renewed + t.Spec.DisconnectTimeout
+-				if a.renewed == 0 || now >= deadline {
++				if a.renewed == 0 {
+ 					// Without a valid lease the task may already run elsewhere.
+ 					a.waiting = true
+ 					continue

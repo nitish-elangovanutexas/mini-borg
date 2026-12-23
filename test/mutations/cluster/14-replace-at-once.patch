@@ -1,0 +1,13 @@
+Place a task again although its old process may still run.
+
+--- a/internal/cluster/state.go
++++ b/internal/cluster/state.go
+@@ -273,7 +273,7 @@
+ 		task := &job.Tasks[id.Index]
+ 		task.Lost++
+ 		s.unplace(w, id)
+-		if job.Spec.KilledOnDisconnect() {
++		if false && job.Spec.KilledOnDisconnect() {
+ 			task.State = Unreachable
+ 			s.unreachable = insert(s.unreachable, id)
+ 		} else {
