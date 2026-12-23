@@ -1,0 +1,13 @@
+Commit entries of older terms by counting replicas (Figure 8).
+
+--- a/internal/raft/replication.go
++++ b/internal/raft/replication.go
+@@ -175,7 +175,7 @@
+ 	if n <= r.log.commit {
+ 		return
+ 	}
+-	if t, ok := r.log.term(n); ok && t == r.term {
++	if _, ok := r.log.term(n); ok {
+ 		r.log.commit = n
+ 	}
+ }

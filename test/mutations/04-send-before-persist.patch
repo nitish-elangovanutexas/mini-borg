@@ -1,0 +1,15 @@
+Send messages before the state they depend on is durable.
+
+--- a/internal/node/replica.go
++++ b/internal/node/replica.go
+@@ -121,6 +121,10 @@
+ 		if !ok {
+ 			return nil
+ 		}
++		for _, m := range rd.Messages {
++			r.transport.Send(m)
++		}
++		rd.Messages = nil
+ 		// Persist before send. A vote or acknowledgement that a crash could take
+ 		// back would let two leaders share a term or lose a committed entry.
+ 		if rd.HardState != nil || len(rd.Entries) > 0 {

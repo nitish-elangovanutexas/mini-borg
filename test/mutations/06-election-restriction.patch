@@ -1,0 +1,11 @@
+Vote for candidates whose log is behind.
+
+--- a/internal/raft/log.go
++++ b/internal/raft/log.go
+@@ -139,5 +139,5 @@
+ // this one (section 5.4.1 of the Raft paper).
+ func (l *raftLog) upToDate(other EntryID) bool {
+ 	last := l.last()
+-	return other.Term > last.Term || (other.Term == last.Term && other.Index >= last.Index)
++	return other.Term >= last.Term || other.Index >= 0
+ }

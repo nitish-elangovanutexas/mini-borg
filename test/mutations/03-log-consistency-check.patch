@@ -1,0 +1,13 @@
+Accept an append whose previous entry has a different term.
+
+--- a/internal/raft/replication.go
++++ b/internal/raft/replication.go
+@@ -79,7 +79,7 @@
+ 
+ 	// The consistency check. By induction, if Prev matches then so does
+ 	// everything before it.
+-	if t, ok := r.log.term(m.Prev.Index); !ok || t != m.Prev.Term {
++	if _, ok := r.log.term(m.Prev.Index); !ok {
+ 		r.send(Message{
+ 			Type:     MsgAppendResponse,
+ 			To:       m.From,
