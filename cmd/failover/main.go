@@ -98,7 +98,7 @@ func run(bin string, nodes, trials int) (err error) {
 
 	var elected, written []time.Duration
 	for i := range trials {
-		e, w, err := c.trial(i)
+		e, w, err := c.trial()
 		if err != nil {
 			return fmt.Errorf("trial %d: %w", i+1, err)
 		}
@@ -111,10 +111,10 @@ func run(bin string, nodes, trials int) (err error) {
 	return nil
 }
 
-func (c *cluster) trial(i int) (elected, written time.Duration, err error) {
+func (c *cluster) trial() (elected, written time.Duration, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), trialTimeout)
 	defer cancel()
-	if _, err := c.client.Propose(ctx, fmt.Appendf(nil, "before %d", i)); err != nil {
+	if _, err := c.client.BarrierOnLeader(ctx); err != nil {
 		return 0, 0, err
 	}
 	if _, err := c.client.Converged(ctx); err != nil {
@@ -151,7 +151,7 @@ func (c *cluster) trial(i int) (elected, written time.Duration, err error) {
 			return err == nil && st.Role == raft.Leader.String() && st.Term > before.Term
 		})
 		go poll(pollCtx, writtenAt, func() bool {
-			_, err := c.client.ProposeTo(pollCtx, id, fmt.Appendf(nil, "after %d", i))
+			_, err := c.client.Barrier(pollCtx, id)
 			return err == nil
 		})
 	}

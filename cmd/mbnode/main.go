@@ -1,4 +1,4 @@
-// Command mbnode runs one member of a Raft cluster.
+// Command mbnode runs one node of the control plane.
 package main
 
 import (
@@ -12,8 +12,11 @@ import (
 	"os/signal"
 	"slices"
 	"syscall"
+	"time"
 
 	"github.com/nitish-elangovanutexas/mini-borg/internal/client"
+	"github.com/nitish-elangovanutexas/mini-borg/internal/cluster"
+	"github.com/nitish-elangovanutexas/mini-borg/internal/controller"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/node"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
 	"github.com/nitish-elangovanutexas/mini-borg/internal/server"
@@ -25,17 +28,21 @@ func main() {
 	id := flag.Uint64("id", 0, "ID of this node; must appear in -peers")
 	peers := flag.String("peers", "", "all members, as 1=host:port,2=host:port,...")
 	data := flag.String("data", "", "directory for the write-ahead log")
+	workerTimeout := flag.Duration("worker-timeout", controller.DefaultWorkerTimeout, "silence after which a worker's tasks are given to others")
 	flag.Parse()
-	if err := run(raft.NodeID(*id), *peers, *data); err != nil {
+	if err := run(raft.NodeID(*id), *peers, *data, *workerTimeout); err != nil {
 		slog.Error("exiting", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(id raft.NodeID, peerList, data string) (err error) {
+func run(id raft.NodeID, peerList, data string, workerTimeout time.Duration) (err error) {
 	peers, err := client.ParsePeers(peerList)
 	if err != nil {
 		return err
+	}
+	if workerTimeout <= 0 {
+		return errors.New("-worker-timeout must be positive")
 	}
 	if data == "" {
 		return errors.New("-data is required")
@@ -64,8 +71,8 @@ func run(id raft.NodeID, peerList, data string) (err error) {
 	}
 	defer func() { err = errors.Join(err, network.Close()) }()
 
-	digest := &server.Digest{}
-	n, err := node.Start(node.Config{ID: id, Peers: slices.Collect(maps.Keys(peers))}, storage, network, digest)
+	machine := cluster.NewMachine()
+	n, err := node.Start(node.Config{ID: id, Peers: slices.Collect(maps.Keys(peers))}, storage, network, machine)
 	if err != nil {
 		return err
 	}
@@ -74,7 +81,7 @@ func run(id raft.NodeID, peerList, data string) (err error) {
 	st := n.Status()
 	slog.Info("started", "node", id, "addr", addr, "term", st.Term, "last_index", st.LastIndex)
 
-	srv := server.New(n, digest)
+	srv := server.New(n, machine, workerTimeout)
 	defer srv.Stop()
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(listener) }()

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs a local cluster, kills the leader, and shows that the cluster keeps
-# accepting commands and that the old leader catches up when it returns.
+# Runs a local cluster, then kills a worker and the leading control plane node
+# with SIGKILL. The jobs must survive both.
 #
 # Usage: scripts/demo.sh [3|5]      (BASE_PORT=7100 by default)
 set -euo pipefail
@@ -19,50 +19,99 @@ peers=
 for ((id = 1; id <= nodes; id++)); do
   peers+="${peers:+,}$id=127.0.0.1:$((base_port + id))"
 done
+export MINI_BORG_PEERS=$peers
 
 step() { printf '\n==> %s\n' "$*"; }
-ctl() { bin/raftctl -peers "$peers" -timeout 20s "$@"; }
+raft() { bin/raftctl -peers "$peers" -timeout 20s "$@"; }
+mb() { bin/mbctl -timeout 20s "$@"; }
 
-start() {
+start_node() {
   bin/mbnode -id "$1" -peers "$peers" -data "$dir/node$1" >>"$dir/node$1.log" 2>&1 &
+  pids[node$1]=$!
+}
+start_worker() {
+  bin/mbworker -name "$1" -peers "$peers" -dir "$dir/$1" -cpu 2 -memory 1GiB >>"$dir/$1.log" 2>&1 &
   pids[$1]=$!
 }
+crash() {
+  kill -9 "${pids[$1]}"
+  wait "${pids[$1]}" 2>/dev/null || true
+  unset "pids[$1]"
+}
+# wait_for <what> <command...>: retries until the command succeeds.
+wait_for() {
+  local what=$1
+  shift
+  for ((i = 0; i < 200; i++)); do
+    if "$@"; then return; fi
+    sleep 0.1
+  done
+  echo "timed out waiting until $what" >&2
+  return 1
+}
+count_running() { mb inspect "$1" | grep -cE "^$1\.[0-9]+ +running +$2 " || true; }
+runs() { [[ $(count_running "$1" "$2") == "$3" ]]; }
+has_state() { mb inspect "$1" | grep -q "^state *$2\$"; }
+workers_alive() { [[ $(mb workers | grep -c ' alive ') == "$1" ]]; }
 
 cleanup() {
   local status=$?
+  trap - EXIT
+  # Workers first: they stop their tasks before they exit.
+  for name in "${!pids[@]}"; do [[ $name == node* ]] || kill "${pids[$name]}" 2>/dev/null || true; done
+  for name in "${!pids[@]}"; do [[ $name == node* ]] || wait "${pids[$name]}" 2>/dev/null || true; done
   kill "${pids[@]}" 2>/dev/null || true
   wait 2>/dev/null || true
   if ((status != 0)); then
-    echo "demo failed; node logs are in $dir/" >&2
+    echo "demo failed; logs are in $dir/" >&2
   fi
+  exit "$status"
 }
 trap cleanup EXIT
 
-go build -o bin/ ./cmd/mbnode ./cmd/raftctl
+go build -o bin/ ./cmd/mbnode ./cmd/mbworker ./cmd/mbctl ./cmd/raftctl
 rm -rf "$dir"
 mkdir "$dir"
 
-step "Starting $nodes nodes"
-for ((id = 1; id <= nodes; id++)); do start "$id"; done
-leader=$(ctl leader)
-echo "node $leader was elected"
+step "Starting $nodes control plane nodes and 3 workers"
+for ((id = 1; id <= nodes; id++)); do start_node "$id"; done
+for w in worker-a worker-b worker-c; do start_worker "$w"; done
+wait_for "all workers are registered" workers_alive 3
+echo "node $(raft leader) leads"
+mb workers
 
-step "Replicating three commands"
-ctl propose "job-1" "job-2" "job-3"
-ctl converge
+step "Submitting a service with 3 replicas, spread over the workers, and a short job"
+service=$(mb submit -name web -replicas 3 -cpu 0.5 -strategy spread sleep 100000)
+short=$(mb submit -name hello sh -c 'echo "hello from task $MINI_BORG_TASK"')
+wait_for "the service runs" runs "$service" '[a-z-]+' 3
+wait_for "the short job is done" has_state "$short" succeeded
+mb list
+cat "$dir"/worker-*/tasks/"$short".0.1/stdout
 
+step "Killing worker-a with SIGKILL"
+crash worker-a
+wait_for "its task runs elsewhere" runs "$service" 'worker-[bc]' 3
+mb inspect "$service"
+
+step "worker-a returns; it first kills the task that it left behind"
+start_worker worker-a
+wait_for "worker-a is back" workers_alive 3
+grep 'killed processes' "$dir/worker-a.log"
+
+leader=$(raft leader)
 step "Killing leader $leader with SIGKILL"
-kill -9 "${pids[$leader]}"
-wait "${pids[$leader]}" 2>/dev/null || true
-old=$leader
-leader=$(ctl leader)
-echo "node $leader took over"
-ctl propose "job-4" "job-5"
-ctl status
+crash "node$leader"
+after=$(mb submit -name after-failover true)
+echo "job $after was accepted by node $(raft leader)"
+wait_for "the new job is done" has_state "$after" succeeded
+runs "$service" 'worker-[bc]' 3
+echo "the service was not disturbed"
 
-step "Restarting node $old from its write-ahead log"
-start "$old"
-ctl converge
+step "Restarting node $leader from its write-ahead log"
+start_node "$leader"
+raft converge
 
-step "All $nodes nodes applied the same commands. State changes seen by node $old:"
-grep -E 'started|state changed' "$dir/node$old.log"
+step "Stopping the service"
+mb stop "$service"
+wait_for "the service has stopped" has_state "$service" stopped
+mb list

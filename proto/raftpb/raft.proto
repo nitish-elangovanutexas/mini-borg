@@ -13,12 +13,10 @@ service RaftTransport {
 
 // Control lets tools talk to a single node.
 service Control {
-  // Propose replicates a command and returns once this node has applied it.
-  //
-  // FAILED_PRECONDITION: this node is not the leader; nothing happened.
-  // ABORTED:             the command lost its place in the log; nothing happened.
-  // Anything else:       the outcome is unknown.
-  rpc Propose(ProposeRequest) returns (ProposeResponse);
+  // Barrier commits an empty command and returns once this node has applied it.
+  // Success proves that this node can commit, and that it has applied everything
+  // that was committed before the call.
+  rpc Barrier(BarrierRequest) returns (BarrierResponse);
   rpc Status(StatusRequest) returns (StatusResponse);
 }
 
@@ -66,11 +64,9 @@ message Message {
   EntryID conflict = 10;
 }
 
-message ProposeRequest {
-  bytes command = 1;
-}
+message BarrierRequest {}
 
-message ProposeResponse {
+message BarrierResponse {
   EntryID id = 1;
 }
 
@@ -84,7 +80,7 @@ message StatusResponse {
   uint64 last_index = 5;
   uint64 commit = 6;
   uint64 applied = 7;
-  // Commands applied since this process started, and a hash chained over them.
+  // Number of commands in the applied prefix of the log, and a hash chained over them.
   // Nodes that applied the same commands in the same order have equal digests.
   uint64 commands = 8;
   string digest = 9;

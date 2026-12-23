@@ -122,7 +122,7 @@ var RaftTransport_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	Control_Propose_FullMethodName = "/miniborg.raft.v1.Control/Propose"
+	Control_Barrier_FullMethodName = "/miniborg.raft.v1.Control/Barrier"
 	Control_Status_FullMethodName  = "/miniborg.raft.v1.Control/Status"
 )
 
@@ -132,12 +132,10 @@ const (
 //
 // Control lets tools talk to a single node.
 type ControlClient interface {
-	// Propose replicates a command and returns once this node has applied it.
-	//
-	// FAILED_PRECONDITION: this node is not the leader; nothing happened.
-	// ABORTED:             the command lost its place in the log; nothing happened.
-	// Anything else:       the outcome is unknown.
-	Propose(ctx context.Context, in *ProposeRequest, opts ...grpc.CallOption) (*ProposeResponse, error)
+	// Barrier commits an empty command and returns once this node has applied it.
+	// Success proves that this node can commit, and that it has applied everything
+	// that was committed before the call.
+	Barrier(ctx context.Context, in *BarrierRequest, opts ...grpc.CallOption) (*BarrierResponse, error)
 	Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error)
 }
 
@@ -149,10 +147,10 @@ func NewControlClient(cc grpc.ClientConnInterface) ControlClient {
 	return &controlClient{cc}
 }
 
-func (c *controlClient) Propose(ctx context.Context, in *ProposeRequest, opts ...grpc.CallOption) (*ProposeResponse, error) {
+func (c *controlClient) Barrier(ctx context.Context, in *BarrierRequest, opts ...grpc.CallOption) (*BarrierResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(ProposeResponse)
-	err := c.cc.Invoke(ctx, Control_Propose_FullMethodName, in, out, cOpts...)
+	out := new(BarrierResponse)
+	err := c.cc.Invoke(ctx, Control_Barrier_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -175,12 +173,10 @@ func (c *controlClient) Status(ctx context.Context, in *StatusRequest, opts ...g
 //
 // Control lets tools talk to a single node.
 type ControlServer interface {
-	// Propose replicates a command and returns once this node has applied it.
-	//
-	// FAILED_PRECONDITION: this node is not the leader; nothing happened.
-	// ABORTED:             the command lost its place in the log; nothing happened.
-	// Anything else:       the outcome is unknown.
-	Propose(context.Context, *ProposeRequest) (*ProposeResponse, error)
+	// Barrier commits an empty command and returns once this node has applied it.
+	// Success proves that this node can commit, and that it has applied everything
+	// that was committed before the call.
+	Barrier(context.Context, *BarrierRequest) (*BarrierResponse, error)
 	Status(context.Context, *StatusRequest) (*StatusResponse, error)
 	mustEmbedUnimplementedControlServer()
 }
@@ -192,8 +188,8 @@ type ControlServer interface {
 // pointer dereference when methods are called.
 type UnimplementedControlServer struct{}
 
-func (UnimplementedControlServer) Propose(context.Context, *ProposeRequest) (*ProposeResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method Propose not implemented")
+func (UnimplementedControlServer) Barrier(context.Context, *BarrierRequest) (*BarrierResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Barrier not implemented")
 }
 func (UnimplementedControlServer) Status(context.Context, *StatusRequest) (*StatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Status not implemented")
@@ -219,20 +215,20 @@ func RegisterControlServer(s grpc.ServiceRegistrar, srv ControlServer) {
 	s.RegisterService(&Control_ServiceDesc, srv)
 }
 
-func _Control_Propose_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(ProposeRequest)
+func _Control_Barrier_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BarrierRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ControlServer).Propose(ctx, in)
+		return srv.(ControlServer).Barrier(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: Control_Propose_FullMethodName,
+		FullMethod: Control_Barrier_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ControlServer).Propose(ctx, req.(*ProposeRequest))
+		return srv.(ControlServer).Barrier(ctx, req.(*BarrierRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -263,8 +259,8 @@ var Control_ServiceDesc = grpc.ServiceDesc{
 	HandlerType: (*ControlServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
-			MethodName: "Propose",
-			Handler:    _Control_Propose_Handler,
+			MethodName: "Barrier",
+			Handler:    _Control_Barrier_Handler,
 		},
 		{
 			MethodName: "Status",

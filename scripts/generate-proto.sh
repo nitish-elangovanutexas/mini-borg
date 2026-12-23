@@ -10,4 +10,4 @@ go build -modfile=tools/go.mod -o .tools/bin/ \
 PATH="$PWD/.tools/bin:$PATH" .tools/protoc-*/bin/protoc \
   --go_out=. --go_opt=paths=source_relative \
   --go-grpc_out=. --go-grpc_opt=paths=source_relative \
-  proto/raftpb/raft.proto
+  proto/raftpb/raft.proto proto/clusterpb/cluster.proto

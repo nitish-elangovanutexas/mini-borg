@@ -1,4 +1,4 @@
-// Command raftctl inspects a Raft cluster and proposes commands to it.
+// Command raftctl inspects the Raft layer of a control plane. Use mbctl for jobs.
 package main
 
 import (
@@ -18,7 +18,7 @@ const usage = `usage: raftctl -peers 1=host:port,... [-timeout 10s] <command>
 commands:
   status               print the state of every reachable node
   leader               wait for a leader and print its ID
-  propose <text>...    replicate each argument as one command
+  barrier              commit an empty command, which proves that the cluster can commit
   converge             wait until all nodes applied the same log, then print status
 `
 
@@ -33,13 +33,13 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	if err := run(ctx, *peers, flag.Arg(0), flag.Args()[1:]); err != nil {
+	if err := run(ctx, *peers, flag.Arg(0)); err != nil {
 		fmt.Fprintln(os.Stderr, "raftctl:", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, peerList, command string, args []string) error {
+func run(ctx context.Context, peerList, command string) error {
 	peers, err := client.ParsePeers(peerList)
 	if err != nil {
 		return err
@@ -60,14 +60,12 @@ func run(ctx context.Context, peerList, command string, args []string) error {
 		}
 		fmt.Println(id)
 		return nil
-	case "propose":
-		for _, arg := range args {
-			id, err := c.Propose(ctx, []byte(arg))
-			if err != nil {
-				return fmt.Errorf("propose %q: %w", arg, err)
-			}
-			fmt.Printf("committed %q at index %d in term %d\n", arg, id.Index, id.Term)
+	case "barrier":
+		id, err := c.BarrierOnLeader(ctx)
+		if err != nil {
+			return err
 		}
+		fmt.Printf("committed at index %d in term %d\n", id.Index, id.Term)
 		return nil
 	case "converge":
 		all, err := c.Converged(ctx)

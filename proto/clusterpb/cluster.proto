@@ -1,0 +1,169 @@
+syntax = "proto3";
+
+package miniborg.cluster.v1;
+
+option go_package = "github.com/nitish-elangovanutexas/mini-borg/proto/clusterpb";
+
+// Only the leader serves these APIs. Every call can fail like this:
+//
+//   FAILED_PRECONDITION: this node is not the leader; nothing happened.
+//   ABORTED:             lost to a leader change; nothing happened.
+//   INVALID_ARGUMENT, NOT_FOUND: the request itself is wrong.
+//   DATA_LOSS:           the session has expired. An earlier attempt of the same
+//                        request may have been applied, but this one was not.
+//   anything else:       the outcome is unknown; repeat the request.
+
+// Scheduler is the API for users.
+service Scheduler {
+  // OpenSession starts a session for deduplication. Submit and Stop carry the
+  // session and a number that grows with each new request. Repeating a request
+  // with the same number, on any node, has no further effect and returns the
+  // original answer.
+  rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse);
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  rpc Stop(StopRequest) returns (StopResponse);
+
+  // Reads are linearizable: they see everything acknowledged before the call.
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
+  rpc GetJob(GetJobRequest) returns (GetJobResponse);
+  rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+}
+
+// WorkerGateway is the API for worker agents.
+service WorkerGateway {
+  // Register announces a worker that runs nothing. Whatever an earlier
+  // incarnation of the same name ran is rescheduled.
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  // Connect exchanges reports and assignments. The node answers every report and
+  // also sends new assignments as soon as they are committed.
+  rpc Connect(stream WorkerReport) returns (stream Assignments);
+}
+
+message OpenSessionRequest {}
+
+message OpenSessionResponse {
+  uint64 session = 1;
+}
+
+message Resources {
+  int64 cpu_milli = 1;
+  int64 memory_bytes = 2;
+}
+
+message JobSpec {
+  string name = 1;
+  repeated string command = 2;
+  int32 replicas = 3;
+  Resources resources = 4; // per task
+  string strategy = 5; // best-fit or spread
+  int32 max_retries = 6;
+}
+
+message SubmitRequest {
+  uint64 session = 1;
+  uint64 seq = 2;
+  JobSpec spec = 3;
+}
+
+message SubmitResponse {
+  uint64 job = 1;
+}
+
+message StopRequest {
+  uint64 session = 1;
+  uint64 seq = 2;
+  uint64 job = 3;
+}
+
+message StopResponse {}
+
+message Exit {
+  int32 code = 1;
+  string reason = 2;
+}
+
+message Task {
+  string state = 1;
+  uint64 epoch = 2;
+  string worker = 3;
+  int32 failures = 4;
+  int32 lost = 5;
+  Exit last_exit = 6;
+}
+
+message Job {
+  uint64 id = 1;
+  JobSpec spec = 2;
+  string summary = 3;
+  repeated Task tasks = 4;
+}
+
+message ListJobsRequest {}
+
+message ListJobsResponse {
+  repeated Job jobs = 1;
+}
+
+message GetJobRequest {
+  uint64 id = 1;
+}
+
+message GetJobResponse {
+  Job job = 1;
+}
+
+message ListWorkersRequest {}
+
+message Worker {
+  string name = 1;
+  uint64 incarnation = 2;
+  bool alive = 3;
+  Resources capacity = 4;
+  Resources free = 5;
+  int32 tasks = 6;
+}
+
+message ListWorkersResponse {
+  repeated Worker workers = 1;
+}
+
+message RegisterRequest {
+  string worker = 1;
+  Resources capacity = 2;
+}
+
+message RegisterResponse {
+  uint64 incarnation = 1;
+}
+
+message TaskID {
+  uint64 job = 1;
+  int32 index = 2;
+}
+
+message TaskReport {
+  TaskID task = 1;
+  uint64 epoch = 2;
+  Exit exit = 3; // absent while the task runs
+}
+
+message WorkerReport {
+  string worker = 1;
+  uint64 incarnation = 2;
+  repeated TaskReport tasks = 3;
+}
+
+message Assignment {
+  TaskID task = 1;
+  uint64 epoch = 2;
+  bool stop = 3;
+  JobSpec spec = 4;
+}
+
+message Assignments {
+  string worker = 1;
+  uint64 incarnation = 2;
+  uint64 version = 3;
+  bool fenced = 4;
+  repeated Assignment tasks = 5;
+}
