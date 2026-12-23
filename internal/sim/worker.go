@@ -150,12 +150,17 @@ func (sw *simWorker) Start(k agent.Key, spec cluster.JobSpec) {
 	if !used.Fits(sw.capacity) {
 		l.w.fail(fmt.Errorf("overcommit: processes on %s need %+v of %+v", sw.name, used, sw.capacity))
 	}
-	// A second process of a task is legitimate only if the control plane has given
-	// up the worker that runs the first.
+	// Two processes of one task are legitimate only if the control plane has given
+	// up at least one of their workers. That may also be this one: a lost worker
+	// that hears from a node with an old state can still start a stale task.
 	l.truth.Read(func(s *cluster.State) {
+		goodStanding := func(p *process) bool {
+			w := s.Worker(p.worker.name)
+			return w.Alive && w.Incarnation == p.incarnation
+		}
 		for _, other := range l.workers {
 			for _, o := range other.processes {
-				if w := s.Worker(other.name); o.key.Task == k.Task && w.Alive && w.Incarnation == o.incarnation {
+				if o.key.Task == k.Task && goodStanding(o) && goodStanding(p) {
 					l.w.fail(fmt.Errorf("%v runs as epoch %d on %s and as epoch %d on %s, both in good standing",
 						k.Task, k.Epoch, sw.name, o.key.Epoch, other.name))
 				}

@@ -5,21 +5,22 @@ plan and WALKTHROUGH.md for why things are the way they are.
 
 ## Status
 
-Milestone 1 of 3 (Raft under fault tests) is complete. Not started: scheduler,
-workers, `mbctl` (milestone 2); snapshots, cgroups, benchmarks (milestone 3).
+Milestones 1 (Raft under fault tests) and 2 (scheduler, workers, `mbctl`) are
+complete. Not started: snapshots, cgroups, benchmarks (milestone 3).
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
 | `make check` | Everything CI runs except the demo |
-| `make test` / `make race` | All tests, with 200 simulator seeds |
-| `make sweep SEEDS=10000 START=1` | Simulator sweep |
-| `make replay SEED=42` | Replay one seed with a full trace |
+| `make test` / `make race` | All tests, with 200 simulator seeds per workload |
+| `make sweep SEEDS=10000 START=1` | Simulator sweep, both workloads |
+| `make replay LOAD=cluster SEED=42` | Replay one seed with a full trace; `LOAD` is `raft` or `cluster` |
+| `scripts/random-sweep.sh 20000` | Sweep from a random first seed; runs weekly in CI |
 | `make mutation` | Break the code on purpose; every mutation must be caught |
 | `make lint` | gofmt, vet, staticcheck |
 | `make proto` | Regenerate protobuf code (downloads the pinned protoc) |
-| `make demo` | 3 local nodes, kill the leader, recover |
+| `make demo` | 3 local nodes and 3 workers; kill a worker and the leader |
 | `make failover` | Measure failover time |
 
 One test: `go test ./internal/raft -run TestFigure8`.
@@ -32,11 +33,17 @@ One test: `go test ./internal/raft -run TestFigure8`.
 | `internal/node` | Driver. `Replica` is synchronous, `Node` adds the goroutine |
 | `internal/wal` | Durable log |
 | `internal/transport` | Raft messages over gRPC |
-| `internal/server`, `internal/client` | Control API, both ends |
-| `internal/sim` | Deterministic simulator, for tests only |
-| `proto/raftpb` | Protobuf schema and generated code |
-| `cmd/mbnode`, `cmd/raftctl`, `cmd/failover` | Node, inspection tool, measurement |
-| `test/mutations` | Patches used by `make mutation` |
+| `internal/cluster` | Replicated state machine: jobs, tasks, workers, sessions |
+| `internal/scheduler` | Placement: a pure function of the state |
+| `internal/controller` | What the leader does: place, record reports, expire workers. No goroutines |
+| `internal/agent` | Worker protocol. `Agent` is synchronous, `Run` adds goroutines and streams |
+| `internal/executor` | Runs tasks as Linux processes |
+| `internal/server`, `internal/client` | gRPC APIs, both ends; `internal/wire` converts types |
+| `internal/sim` | Deterministic simulator, for tests only. `world.go` has nodes, network and faults; workloads are `raft` (`kv.go`, `client.go`) and `cluster` (`cluster.go`, `worker.go`) |
+| `proto/raftpb`, `proto/clusterpb` | Protobuf schemas and generated code |
+| `cmd/mbnode`, `cmd/mbworker`, `cmd/mbctl` | Control plane node, worker agent, job CLI |
+| `cmd/raftctl`, `cmd/failover` | Raft inspection, measurement |
+| `test/mutations/<workload>` | Patches used by `make mutation` |
 | `tools` | Separate module that pins developer tools |
 
 ## Invariants
@@ -57,14 +64,23 @@ Breaking one of these is a correctness bug even if the tests pass.
 9. `internal/sim` draws all randomness from the seeded generator and uses no
    goroutines or real time. No binary imports it.
 
+10. `internal/cluster` applies commands deterministically: no clock, randomness, or
+    map iteration that affects results.
+11. Every command is validated when it is applied. Capacity, worker incarnation and
+    task epoch are never taken on trust from the proposer.
+12. Workers are told only what is committed. An agent ignores other incarnations and
+    older versions, and registers only while it runs nothing.
+13. A task holds its resources until its worker reports the exit or is lost.
+
 ## Conventions
 
-- A changed or new protocol rule needs a targeted test in `internal/raft` and a
-  patch in `test/mutations` that removes the rule.
+- A changed or new protocol rule needs a targeted test in its package and a patch in
+  `test/mutations` that removes the rule.
 - If a mutation patch no longer applies, update the patch. Do not delete it.
 - When a seed fails, find out first whether the code or the simulator is wrong.
   Record real bugs in WALKTHROUGH.md with seed, symptom, cause and fix.
-- Changing the simulator changes what every seed means.
+- Changing the simulator changes what every seed means. Push CI runs fixed seeds, so
+  a red build is caused by the commit.
 - Publish only measured numbers, together with how they were measured.
 - Comments explain why. Errors are wrapped with a package prefix (`wal: ...`).
 - If the code departs from DESIGN.md, update DESIGN.md and say why.

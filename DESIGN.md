@@ -8,9 +8,10 @@ A fault-tolerant cluster scheduler in Go. Users submit jobs, the control plane p
 
 | Component | Responsibility |
 |---|---|
-| mbctl | CLI to submit, list, inspect and stop jobs |
-| control plane (3 or 5 replicas) | Stores cluster state through Raft; the leader schedules |
-| worker agent | Sends heartbeats, runs and monitors tasks |
+| `mbctl` | CLI to submit, list, inspect and stop jobs |
+| `mbnode`, the control plane (3 or 5 replicas) | Stores cluster state through Raft; the leader schedules |
+| `mbworker`, the worker agent | Sends heartbeats, runs and monitors tasks |
+| `raftctl` | Inspects the Raft layer |
 
 All RPCs use gRPC with Protocol Buffers.
 
@@ -30,13 +31,44 @@ The core sees time only as ticks. The simulator in `internal/sim` runs the core,
 
 Extensions to the basic algorithm: pre-vote, check-quorum, fast conflict backtracking, and a no-op entry at the start of each term.
 
+## Cluster state
+
+`internal/cluster` is the state machine on top of the log: jobs, tasks, workers and client sessions. Applying a command depends only on the state and the command, so all replicas stay equal.
+
+A proposal is a request, not a fact. The leader that made it may be out of date when it commits, so every command is checked again when it is applied. A placement takes effect only if the task still waits, the worker incarnation is still alive and the resources are still free. Correctness therefore does not depend on there being only one leader.
+
+| Token | Source | Purpose |
+|---|---|---|
+| Task epoch | Incremented by each assignment | Tells reports about an old assignment from the current one |
+| Worker incarnation | Log index of the registration | Identifies one life of a worker; everything placed on an earlier one is gone |
+| State version | Log index of the latest command | Lets a worker ignore answers from deposed leaders |
+| Session and sequence number | Log index of the session, counter of the client | Makes repeated requests harmless |
+
 ## Scheduling
 
-Filter workers that have enough free CPU and memory, then score them (best fit first, spread as an alternative). Placement decisions go through the Raft log before a worker is told to start anything.
+`internal/scheduler` filters workers that have enough free CPU and memory, then scores them: best fit by default, spread as an option per job. Tasks are considered in the order of submission. One that fits nowhere is skipped and does not block others. Placement decisions go through the Raft log before a worker is told to start anything.
+
+`internal/controller` runs on the leader. It plans, records what workers report, and declares silent workers lost. Heartbeats themselves are not replicated; only their consequences are. A new leader gives every worker a full timeout.
+
+## Workers
+
+`internal/agent` keeps a stream to the leader. The worker sends complete reports, and the leader answers with the complete list of assignments. Nothing is a delta, so lost, repeated and reordered messages do no harm. The agent follows three rules:
+
+1. It obeys only assignments for its own incarnation.
+2. It ignores assignments with a lower version than one it has seen.
+3. It registers only while nothing runs.
 
 ## Failure handling
 
-A worker that misses heartbeats is marked dead and its tasks are rescheduled. A partitioned worker may still be running old tasks, so each assignment carries an epoch and stale assignments are stopped when the worker reconnects.
+A worker that misses heartbeats for 3 seconds is declared lost and its tasks are rescheduled. A partitioned worker may still be running them. When it reconnects it learns that its incarnation is over, stops everything, and registers again. Its late reports carry an old epoch and are ignored.
+
+Resources of a task are released only when its worker reports that all its processes are gone, or when the worker is lost. So a worker never runs more than it offered, even while tasks are being stopped.
+
+If an agent crashes, its processes keep running. The next agent on the same directory kills them before it registers.
+
+## Client requests
+
+Submit and stop carry a session and a sequence number. The state machine remembers the latest answer of each session, so a client can repeat a request on any node until it is answered. Sessions that have not been used for longest are evicted at 4,096. A request from an evicted session fails instead of being applied again.
 
 ## Isolation
 
@@ -47,7 +79,7 @@ Tasks are Linux processes limited with cgroups v2. Development on macOS or Windo
 | Dates | Done when |
 |---|---|
 | Dec 23-29 (done) | Raft elects a leader and replicates a log under fault tests |
-| Dec 30-Jan 5 | Jobs run on workers and survive a worker or leader death |
+| Dec 30-Jan 5 (done) | Jobs run on workers and survive a worker or leader death |
 | Jan 6-11 | Snapshots, cgroup limits, benchmarks, README |
 
 ## Measurements to publish
@@ -62,4 +94,6 @@ Container images, networking between tasks, authentication, multi-tenancy.
 
 - **Check-quorum was added.** It was not planned. Pre-vote makes followers refuse elections while they hear a leader, so a leader that can send but not receive would block the cluster forever: it commits nothing, yet nobody can replace it. A leader now steps down when a majority has been silent for one election timeout.
 - **Raft messages use one-way streams, not request/response RPCs.** The core treats every message as independent, so a reply is just another message. This keeps the core free of pending calls and lets the simulator lose requests and replies separately.
-- **Two tools were added:** `mbnode` runs a bare Raft member and `raftctl` inspects one. They stand in for the control plane until it exists. `mbctl` remains reserved for the job CLI.
+- **`raftctl` was added** to inspect the Raft layer independently of jobs.
+- **Workers have incarnations in addition to task epochs.** Epochs alone protect the recorded state, but not the machine: a returning worker could be given new tasks while old ones still use its resources. Requiring a new registration, which happens only when nothing runs, closes that gap.
+- **A partitioned worker does not stop its tasks by itself.** Until it reconnects, a task may run twice, once under each epoch, but only the newer one is accepted. Stopping early would need clocks to be trusted and would kill all tasks whenever the control plane is down.
