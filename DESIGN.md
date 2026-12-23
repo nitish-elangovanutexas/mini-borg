@@ -98,11 +98,11 @@ Development on macOS or Windows runs workers inside a Linux VM.
 |---|---|
 | Dec 23-29 (done) | Raft elects a leader and replicates a log under fault tests |
 | Dec 30-Jan 5 (done) | Jobs run on workers and survive a worker or leader death |
-| Jan 6-11 | Snapshots, cgroup limits, benchmarks, README |
+| Jan 6-11 (done) | Snapshots, cgroup limits, benchmarks, README |
 
 ## Measurements to publish
 
-Leader failover time, task recovery time after a worker dies, jobs placed per second, and the number of randomized fault-test runs passed.
+Leader failover time, task recovery time after a worker dies, jobs placed per second, and the number of randomized fault-test runs passed. `make bench` and `make sweep` produce them; the results are in the README.
 
 ## Out of scope
 
@@ -114,4 +114,5 @@ Container images, networking between tasks, authentication, multi-tenancy.
 - **Raft messages use one-way streams, not request/response RPCs.** The core treats every message as independent, so a reply is just another message. This keeps the core free of pending calls and lets the simulator lose requests and replies separately.
 - **`raftctl` was added** to inspect the Raft layer independently of jobs.
 - **Workers have incarnations in addition to task epochs.** Epochs alone protect the recorded state, but not the machine: a returning worker could be given new tasks while old ones still use its resources. Requiring a new registration, which happens only when nothing runs, closes that gap.
+- **Snapshots are sent as one message** and not in chunks as in the paper, because the state is bounded.
 - **A partitioned worker does not stop its tasks by itself.** Until it reconnects, a task may run twice, once under each epoch, but only the newer one is accepted. Stopping early would need clocks to be trusted and would kill all tasks whenever the control plane is down.

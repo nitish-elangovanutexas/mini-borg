@@ -5,8 +5,8 @@ plan and WALKTHROUGH.md for why things are the way they are.
 
 ## Status
 
-Milestones 1 (Raft under fault tests) and 2 (scheduler, workers, `mbctl`) are
-complete. Milestone 3: snapshots and cgroups are done; benchmarks are not.
+All three milestones are complete: Raft under fault tests; scheduler, workers and
+`mbctl`; snapshots, cgroup limits and benchmarks.
 
 ## Commands
 
@@ -22,7 +22,7 @@ complete. Milestone 3: snapshots and cgroups are done; benchmarks are not.
 | `make lint` | gofmt, vet, staticcheck |
 | `make proto` | Regenerate protobuf code (downloads the pinned protoc) |
 | `make demo` | 3 local nodes and 3 workers; kill a worker and the leader |
-| `make failover` | Measure failover time |
+| `make bench` | Measure failover, task recovery and placement; keep the machine idle |
 
 One test: `go test ./internal/raft -run TestFigure8`.
 
@@ -43,7 +43,7 @@ One test: `go test ./internal/raft -run TestFigure8`.
 | `internal/sim` | Deterministic simulator, for tests only. `world.go` has nodes, network and faults; workloads are `raft` (`kv.go`, `client.go`) and `cluster` (`cluster.go`, `worker.go`) |
 | `proto/raftpb`, `proto/clusterpb` | Protobuf schemas and generated code |
 | `cmd/mbnode`, `cmd/mbworker`, `cmd/mbctl` | Control plane node, worker agent, job CLI |
-| `cmd/raftctl`, `cmd/failover` | Raft inspection, measurement |
+| `cmd/raftctl`, `cmd/bench` | Raft inspection, measurements |
 | `test/mutations/<workload>` | Patches used by `make mutation`; `executor` has no simulator workload |
 | `tools` | Separate module that pins developer tools |
 
@@ -78,7 +78,9 @@ Breaking one of these is a correctness bug even if the tests pass.
     commit index, and keeps the entries after it if its log matches.
 15. A task's process is created inside its cgroup, never moved there. Its end is
     reported only when the cgroup is empty.
-16. A new log file gets its name only after its contents are durable, and nothing is
+16. Whatever changes a worker's assignments also sets `Worker.changed`. Streams to
+    workers look at nothing else.
+17. A new log file gets its name only after its contents are durable, and nothing is
     acknowledged before the directory is synced. A damaged first frame is corruption.
 
 ## Conventions
@@ -90,6 +92,8 @@ Breaking one of these is a correctness bug even if the tests pass.
   Record real bugs in WALKTHROUGH.md with seed, symptom, cause and fix.
 - Changing the simulator changes what every seed means. Push CI runs fixed seeds, so
   a red build is caused by the commit.
+- The numbers in README.md and the mutation tables in WALKTHROUGH.md belong to one
+  version of the code. Measure again when it changes in a way that matters to them.
 - Publish only measured numbers, together with how they were measured.
 - Comments explain why. Errors are wrapped with a package prefix (`wal: ...`).
 - If the code departs from DESIGN.md, update DESIGN.md and say why.

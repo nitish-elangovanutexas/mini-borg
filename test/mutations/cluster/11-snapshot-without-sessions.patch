@@ -9,5 +9,5 @@ Leave client sessions out of snapshots.
 -	maps.Copy(s.sessions, e.Sessions)
 +	maps.Copy(s.sessions, map[uint64]*Session{})
  	for _, w := range e.Workers {
- 		w.tasks = map[TaskID]struct{}{}
+ 		w.tasks, w.changed = map[TaskID]struct{}{}, s.version
  		s.workers[w.Name] = w

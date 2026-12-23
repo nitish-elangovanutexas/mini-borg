@@ -94,31 +94,39 @@ Raft (`test/mutations/raft`):
 
 | Rule removed | Targeted test that fails | Simulator |
 |---|---|---|
-| 01 Commit only entries of the current term | `TestFigure8` | Leader completeness, seed 2324 (1 of 3,000 seeds) |
-| 02 Persist the vote | `TestVoteOncePerTermAcrossRestart` | Election safety, e.g. seed 374 |
+| 01 Commit only entries of the current term | `TestFigure8` | Commit safety, e.g. seed 111 |
+| 02 Persist the vote | `TestVoteOncePerTermAcrossRestart` | Election safety, e.g. seed 284 |
 | 03 Log consistency check | `TestDivergentLogs`, `TestFigure8` and 2 more | Log matching, e.g. seed 1 |
-| 04 Persist before send | `TestFlushPersistsBeforeSending` and 1 more | Election safety, e.g. seed 135 |
-| 05 fsync | `TestRecoversFromTornWriteAtEveryByte` and 4 more | Election safety, e.g. seed 2 |
-| 06 Vote only for up-to-date logs | `TestVoteRequiresUpToDateLog` | Leader completeness, e.g. seed 4 |
+| 04 Persist before send | `TestFlushPersistsBeforeSending` and 2 more | Commit safety, e.g. seed 3 |
+| 05 fsync | `TestRecoversFromTornWriteAtEveryByte` and 5 more | Corrupt log at restart, e.g. seed 2 |
+| 06 Vote only for up-to-date logs | `TestVoteRequiresUpToDateLog` | Leader completeness, e.g. seed 1 |
 | 07 Follower commit bound | `TestFollowerCommitsOnlyMatchedPrefix` | Not found |
-| 08 Truncate only at a conflict | `TestDelayedAppendDoesNotTruncate` and 1 more | Leader completeness, e.g. seed 22 |
+| 08 Truncate only at a conflict | `TestDelayedAppendDoesNotTruncate` and 1 more | Commit safety, e.g. seed 10 |
 | 09 Check-quorum | `TestOneWayPartitionRecovers` and 1 more | Not found |
+| 10 Ignore old snapshots | `TestLateSnapshotDoesNotTurnBackTime` | State goes back, e.g. seed 39 |
+| 11 Keep matching entries after a snapshot | `TestSnapshotKeepsMatchingSuffix` | No recovery, e.g. seed 110 |
+| 12 Sync a new log file before the rename | `TestDamagedFirstFrameIsCorruption` and 6 more | Corrupt log at restart, e.g. seed 5 |
+| 13 Sync the directory after the rename | `TestSnapshotReplacesLog` and 5 more | Leader completeness, e.g. seed 5 |
+| 14 Load the snapshot at the start | `TestStartsFromSnapshot` and 1 more | Skipped command, e.g. seed 1 |
+| 15 Send a lost snapshot again | `TestLostSnapshotIsSentAgain` | No recovery, e.g. seed 12 |
 
 Scheduler and workers (`test/mutations/cluster`):
 
 | Rule removed | Targeted test that fails | Simulator |
 |---|---|---|
-| 01 Check capacity when a placement is applied | `TestPlaceChecksCapacityWhenApplied` and 1 more | Overcommit in the state, e.g. seed 90 |
-| 02 Match a report's epoch | `TestStaleReportsAreIgnored` and 1 more | Result does not match the process, e.g. seed 1 |
+| 01 Check capacity when a placement is applied | `TestPlaceChecksCapacityWhenApplied` and 1 more | Overcommit in the state, e.g. seed 130 |
+| 02 Match a report's epoch | `TestStaleReportsAreIgnored` and 1 more | Result does not match the process, e.g. seed 5 |
 | 03 Deduplicate requests | `TestSessionsApplyOnce` and 1 more | One submission, two jobs, e.g. seed 1 |
-| 04 Refuse overtaken requests | `TestSessionsApplyOnce` | One submission, two jobs, e.g. seed 191 |
-| 05 Place only on live incarnations | `TestPlaceIgnoresPlacedTasksAndGoneWorkers` | Task on a lost worker, e.g. seed 50 |
-| 06 Hold resources until the process has ended | `TestStopKeepsResourcesUntilExit` | Overcommit on the machine, e.g. seed 9 |
-| 07 Ignore older versions | `TestIgnoresOldVersions` | An epoch is started twice, e.g. seed 12 |
+| 04 Refuse overtaken requests | `TestSessionsApplyOnce` | One submission, two jobs, e.g. seed 15 |
+| 05 Place only on live incarnations | `TestPlaceIgnoresPlacedTasksAndGoneWorkers` | Task on a lost worker, e.g. seed 1 |
+| 06 Hold resources until the process has ended | `TestStopKeepsResourcesUntilExit` | Overcommit on the machine, e.g. seed 12 |
+| 07 Ignore older versions | `TestIgnoresOldVersions` | An epoch is started twice, e.g. seed 9 |
 | 08 Register only while nothing runs | `TestFencedAgentStopsEverythingBeforeRegistering` | Overcommit on the machine, e.g. seed 15 |
-| 09 Remember exits until they are recorded | `TestRunsAndReports` and 2 more | An epoch is started twice, e.g. seed 1 |
-| 10 Give up on silent workers | `TestDeclaresSilentWorkerLost` and 2 more | Tasks never run, e.g. seed 3 |
-
+| 09 Remember exits until they are recorded | `TestRunsAndReports` and 3 more | An epoch is started twice, e.g. seed 1 |
+| 10 Give up on silent workers | `TestDeclaresSilentWorkerLost` and 2 more | Tasks never run, e.g. seed 1 |
+| 11 Keep sessions in snapshots | `TestRestoredStateContinuesAlike` | Nodes answer differently, e.g. seed 1 |
+| 12 Count running tasks after loading a snapshot | `TestRestoredStateContinuesAlike` | Nodes disagree on the state, e.g. seed 9 |
+| 13 Notice that a stop changes assignments | `TestAssignmentsChanged` | Unnoticed change, e.g. seed 1 |
 
 Limits (`test/mutations/executor`, run against real processes, without the simulator):
 
@@ -129,9 +137,20 @@ Limits (`test/mutations/executor`, run against real processes, without the simul
 | 03 End the whole task when memory runs out | `TestMemoryLimit` |
 | 04 Kill the cgroup of a crashed worker | `TestLeftoverCgroupIsDestroyed` |
 
-The seeds are valid for the simulator at commit `e18953a`. Raft rule 01 shows why
-targeted tests matter: Figure 8 needs such a specific sequence of crashes that random
-search found it once in 3,000 runs, which is more than CI runs per push.
+The seeds are valid for the simulator at commit `5b9fbc4`.
+
+**How rule 01 became easy to find.** The simulator used to find the broken commit rule in
+1 of 6,000 seeds. Figure 8 needs a precise series of crashes, and then one more election
+that the right node has to win. Two changes brought this to 149 of the same number, about
+1 in 40:
+
+- *Look ahead instead of waiting.* Whenever an entry is committed, the checker compares the
+  logs of all nodes, including what crashed nodes have on disk, and asks whether a node
+  without that entry could still win an election (`commitIsFinal` in
+  `internal/sim/checker.go`). In correct Raft the answer is always no. In broken code it is
+  often yes, long before anything visible goes wrong. This alone gave 44 of 6,000.
+- *Churn.* In some runs a new leader reaches only few of the others and is then lost. This
+  leaves entries of several terms on few nodes each, which is where the rule matters.
 
 Raft rules 07 and 09 are caught by targeted tests only. For the commit bound, the
 backtracking hint usually lands exactly at the point of divergence, so a stale
@@ -142,9 +161,10 @@ faults stop.
 Scheduler rule 10 was at first caught only by a targeted test, because every simulated
 worker came back sooner or later. Now one machine may stay dead for good.
 
-On the unmodified code, 10,000 seeds of each workload pass. The Raft workload included 60,854 elected leaders,
-149,633 crashes (114,982 in the middle of I/O and 791 during recovery), 131,628
-partitions (65,680 of them one-way) and 425,572 committed entries.
+On the unmodified code, 10,000 seeds of each workload pass. The Raft workload included 64,929 elected leaders,
+157,519 crashes (102,658 in the middle of I/O and 16,030 during recovery), 131,741
+partitions (65,657 of them one-way), 123,599 snapshots taken, 11,763 received from a
+leader, and 396,696 committed entries.
 
 ## Bugs that really happened
 
@@ -215,6 +235,26 @@ its first commit, so their seeds do not reproduce today.
   soon as it hears from an up-to-date node, and nothing it reports is accepted.
 - **Lesson:** a lost worker may not only keep running stale tasks but also start them.
   The design must not assume otherwise, and it does not.
+
+### A restarted node could not get its port back
+
+- **Seed:** none; a CI run failed in `TestClusterSurvivesLeaderLoss`.
+- **Symptom:** `listen tcp 127.0.0.1:39931: bind: address already in use`.
+- **Cause:** the test had chosen a free port, stopped the node and wanted the same port
+  again. Meanwhile an outgoing connection of another test had been given that port.
+- **Fix:** each test cluster listens on a loopback address of its own, which outgoing
+  connections do not use.
+
+### Every command woke every worker's stream
+
+- **Seed:** none; found by the first throughput measurement.
+- **Symptom:** about 1,000 jobs placed per second, the same on a RAM disk, so fsync was not
+  the limit. The leader used 2.7 cores, and 42% of that in `Connect`.
+- **Cause:** each applied command woke the streams of all 100 workers. Each collected and
+  sorted its worker's assignments while it held the lock that the next command needed.
+- **Fix:** the state remembers when each worker's assignments last changed, and a stream
+  looks further only if that is news. This raised it by about 70% in the same setup. The simulator
+  checks after every command that no change goes unmarked.
 
 ## Known limits
 
