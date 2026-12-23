@@ -49,6 +49,7 @@ const (
 // proposed at most once.
 type client struct {
 	w       *World
+	load    *kvWorkload
 	id      int
 	target  raft.NodeID
 	ops     int
@@ -67,7 +68,7 @@ func (c *client) invoke() {
 	}
 	c.ops++
 	w := c.w
-	in := kvInput{Op: len(w.ops), Key: fmt.Sprintf("k%d", w.rng.IntN(clientKeys))}
+	in := kvInput{Op: len(c.load.ops), Key: fmt.Sprintf("k%d", w.rng.IntN(clientKeys))}
 	unique := fmt.Sprintf("%d.%d;", c.id, c.ops)
 	switch w.rng.IntN(5) {
 	case 0, 1:
@@ -77,11 +78,11 @@ func (c *client) invoke() {
 	case 3:
 		in.Kind, in.Value = opAppend, unique
 	case 4:
-		in.Kind, in.Value, in.Expect = opCAS, unique, w.lastValue[in.Key]
+		in.Kind, in.Value, in.Expect = opCAS, unique, c.load.lastValue[in.Key]
 	}
 
 	op := &operation{client: c.id, in: in, call: w.now}
-	w.ops = append(w.ops, op)
+	c.load.ops = append(c.load.ops, op)
 	c.pending = op
 	w.tracef("client %d -> node %d: %v", c.id, c.target, in)
 	target := w.nodes[c.target-1]
@@ -108,7 +109,7 @@ func (c *client) finish(op *operation, res node.Result) {
 		c.redirect()
 	} else {
 		op.outcome, op.returned, op.out = outcomeKnown, c.w.now, res.Value.(kvOutput)
-		c.w.lastValue[op.in.Key] = op.out.Value
+		c.load.lastValue[op.in.Key] = op.out.Value
 		c.w.stats.OpsCompleted++
 		c.w.tracef("client %d <- %q", c.id, op.out.Value)
 	}
@@ -146,9 +147,9 @@ func (c *client) redirect() {
 // exponential. After convergence the replicas tell: if nobody applied it, it had
 // no effect, and otherwise it took effect no later than its first application.
 // Using that makes the check stricter, never weaker.
-func (w *World) checkLinearizable() error {
+func (l *kvWorkload) checkLinearizable() error {
 	var history []porcupine.Operation
-	for _, op := range w.ops {
+	for _, op := range l.ops {
 		h := porcupine.Operation{ClientId: op.client, Input: op.in, Call: op.call}
 		switch {
 		case op.outcome == outcomeKnown:

@@ -3,14 +3,57 @@ package sim
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"github.com/anishathalye/porcupine"
 
 	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
 )
 
-// The key-value store exists only to give tests an application whose behaviour
-// clients can judge. Reads go through the log like writes.
+// kvWorkload replicates a small key-value store. It exists only to give the log an
+// application whose behaviour clients can judge. Reads go through the log like
+// writes.
+type kvWorkload struct {
+	w         *World
+	ops       []*operation
+	lastValue map[string]string // last value any client saw, for useful CAS
+}
+
+func newKVWorkload(w *World) workload {
+	return &kvWorkload{w: w, lastValue: map[string]string{}}
+}
+
+func (l *kvWorkload) start() {
+	for i := range 4 {
+		c := &client{w: l.w, load: l, id: i + 1, target: raft.NodeID(1 + l.w.rng.IntN(l.w.opts.Nodes))}
+		c.think()
+	}
+}
+
+func (l *kvWorkload) newApp(*simNode) app { return &kvStore{load: l, data: map[string]string{}} }
+
+func (l *kvWorkload) probe() []byte {
+	return kvInput{Op: noClient, Kind: opPut, Key: "final", Value: "done"}.encode()
+}
+
+// recoveryLimit is generous: it allows for many split votes in a row.
+func (l *kvWorkload) recoveryLimit() int64 { return 20 * second }
+
+func (l *kvWorkload) stopFaults()   {}
+func (l *kvWorkload) settled() bool { return true }
+
+func (l *kvWorkload) verify() error {
+	first := l.w.nodes[0].app.(*kvStore)
+	for _, n := range l.w.nodes[1:] {
+		if !maps.Equal(n.app.(*kvStore).data, first.data) {
+			return fmt.Errorf("nodes 1 and %d applied the same log but hold different data", n.id)
+		}
+	}
+	return l.checkLinearizable()
+}
+
+// noClient marks the command that probes recovery, which no client issued.
+const noClient = -1
 
 type opKind string
 
@@ -70,17 +113,28 @@ func (in kvInput) next(value string) (string, kvOutput) {
 	return value, out
 }
 
-type kvStore struct{ data map[string]string }
+type kvStore struct {
+	load *kvWorkload
+	data map[string]string
+}
 
-func (s *kvStore) apply(e raft.Entry) (kvInput, kvOutput) {
+// Apply implements node.StateMachine.
+func (s *kvStore) Apply(e raft.Entry) any {
 	var in kvInput
 	if err := json.Unmarshal(e.Data, &in); err != nil {
 		panic(fmt.Sprintf("sim: undecodable command at %v: %v", e.ID(), err))
 	}
 	value, out := in.next(s.data[in.Key])
 	s.data[in.Key] = value
-	return in, out
+	if in.Op != noClient {
+		if op := s.load.ops[in.Op]; !op.applied {
+			op.applied, op.appliedAt = true, s.load.w.now
+		}
+	}
+	return out
 }
+
+func (s *kvStore) flushed() {}
 
 // kvModel tells porcupine what a linearizable store may do. Keys are independent
 // and are checked separately.

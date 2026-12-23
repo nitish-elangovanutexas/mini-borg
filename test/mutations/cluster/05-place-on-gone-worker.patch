@@ -1,0 +1,13 @@
+Place tasks on workers that were declared lost.
+
+--- a/internal/cluster/state.go
++++ b/internal/cluster/state.go
+@@ -236,7 +236,7 @@
+ // place assigns a task if it still waits and the worker still has room.
+ func (s *State) place(p Placement) {
+ 	at, waiting := slices.BinarySearchFunc(s.pending, p.Task, TaskID.Compare)
+-	w := s.current(p.Worker, p.Incarnation)
++	w := s.workers[p.Worker]
+ 	if !waiting || w == nil {
+ 		return
+ 	}

@@ -2,6 +2,7 @@
 
 SEEDS ?= 10000
 START ?= 1
+LOAD ?= raft
 STATICCHECK = go tool -modfile=tools/go.mod staticcheck
 
 .PHONY: build
@@ -28,9 +29,9 @@ sweep: ## Run SEEDS simulator seeds from START
 	go test ./internal/sim -run TestSweep -count=1 -v -timeout 60m -sim.seeds $(SEEDS) -sim.start $(START)
 
 .PHONY: replay
-replay: ## Replay one simulator seed with a full trace: make replay SEED=42
-	@test -n "$(SEED)" || { echo "usage: make replay SEED=<seed>"; exit 2; }
-	go test ./internal/sim -run TestSeed -count=1 -v -sim.seed $(SEED)
+replay: ## Replay one simulator seed with a full trace: make replay LOAD=raft SEED=42
+	@test -n "$(SEED)" || { echo "usage: make replay LOAD=<raft|cluster> SEED=<seed>"; exit 2; }
+	go test ./internal/sim -run TestSeed -count=1 -v -sim.load $(LOAD) -sim.seed $(SEED)
 
 .PHONY: mutation
 mutation: ## Break the code on purpose and check that tests notice

@@ -1,0 +1,13 @@
+Obey assignments that are older than others already seen.
+
+--- a/internal/agent/agent.go
++++ b/internal/agent/agent.go
+@@ -82,7 +82,7 @@
+ 
+ // Handle reconciles the local processes with the control plane's view.
+ func (a *Agent) Handle(as cluster.Assignments) {
+-	if a.incarnation == 0 || as.Worker != a.name || as.Incarnation != a.incarnation || as.Version < a.version {
++	if a.incarnation == 0 || as.Worker != a.name || as.Incarnation != a.incarnation {
+ 		return
+ 	}
+ 	a.version = as.Version

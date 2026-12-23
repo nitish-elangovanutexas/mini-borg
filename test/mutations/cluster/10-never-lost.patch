@@ -1,0 +1,13 @@
+Never give up on silent workers.
+
+--- a/internal/controller/controller.go
++++ b/internal/controller/controller.go
+@@ -121,7 +121,7 @@
+ 		alive[key] = true
+ 		if at, ok := c.heard[key]; !ok {
+ 			c.heard[key] = now
+-		} else if now.Sub(at) >= c.workerTimeout {
++		} else if now.Sub(at) < 0 {
+ 			lost = append(lost, key)
+ 		}
+ 	}

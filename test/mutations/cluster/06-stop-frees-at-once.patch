@@ -1,0 +1,16 @@
+Free the resources of a stopped task before its process has ended.
+
+--- a/internal/cluster/state.go
++++ b/internal/cluster/state.go
+@@ -193,7 +193,10 @@
+ 	if !job.Finished() {
+ 		job.StopRequested = true
+ 		for i := range job.Tasks {
+-			if job.Tasks[i].State == Pending {
++			if t := job.Tasks[i]; t.State.Placed() {
++				s.unplace(s.workers[t.Worker], TaskID{id, i})
++				s.finish(TaskID{id, i}, Stopped)
++			} else if t.State == Pending {
+ 				s.finish(TaskID{id, i}, Stopped)
+ 			}
+ 		}

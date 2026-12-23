@@ -1,0 +1,13 @@
+Run a repeated request again.
+
+--- a/internal/cluster/state.go
++++ b/internal/cluster/state.go
+@@ -160,8 +160,6 @@
+ 	}
+ 	session.UsedAt = s.version
+ 	switch {
+-	case c.Seq == session.Seq:
+-		return session.Result
+ 	case c.Seq < session.Seq:
+ 		return Result{Err: ErrOutOfOrder}
+ 	}
