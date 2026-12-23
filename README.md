@@ -2,25 +2,68 @@
 
 Fault-tolerant cluster scheduler in Go with a from-scratch Raft implementation.
 
-**Status:** jobs run on workers and survive the death of a worker or of the leading
-control plane node. More benchmarks come next; see [DESIGN.md](DESIGN.md) for the plan and [WALKTHROUGH.md](WALKTHROUGH.md) for
-design decisions and bugs.
+Submit a job, and it runs on some worker within its CPU and memory limits. Kill a worker
+or the leading control plane node, and it keeps running or runs again elsewhere.
+Everything between the API and the disk is in this repository; the only libraries that
+the binaries use directly are gRPC, Protocol Buffers and `golang.org/x/sys`.
+
+[DESIGN.md](DESIGN.md) has the plan, [WALKTHROUGH.md](WALKTHROUGH.md) the reasons and
+the bugs that were found.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  ctl[mbctl] -->|submit, stop, list| api
+
+  subgraph leader[mbnode, leader]
+    api[gRPC API] --> raft
+    controller[controller and scheduler] -->|place, lost, report| raft[Raft]
+    raft -->|committed commands| state[(cluster state)]
+    state --> controller
+    raft --- wal[(log and snapshot)]
+  end
+
+  raft <-->|replicate| f1[mbnode, follower]
+  raft <-->|replicate| f2[mbnode, follower]
+
+  state -->|assignments| w1
+  state -->|assignments| w2
+  w1 -->|heartbeats, results| controller
+  w2 -->|heartbeats, results| controller
+
+  subgraph machine1[machine]
+    w1[mbworker] --> t1[task in a cgroup]
+    w1 --> t2[task in a cgroup]
+  end
+  subgraph machine2[machine]
+    w2[mbworker] --> t3[task in a cgroup]
+  end
+```
+
+- Every change is a command in the replicated log. Nothing is acknowledged, and no worker
+  is told anything, before a majority has the command on disk.
+- Commands are checked again when they are applied, so a deposed leader can neither
+  overcommit a worker nor place a task twice.
+- Each assignment of a task has an epoch, and each life of a worker an incarnation. A
+  worker that comes back after its tasks were moved finds out, and stops them.
 
 ## What works
 
-- Submitting, listing, inspecting and stopping jobs with `mbctl`. Requests are
-  deduplicated, so they can be repeated across leader changes.
-- Placement by free CPU and memory, best fit or spread. Every placement is committed
-  through Raft, and checked again when it is applied, before a worker hears of it.
-- Workers that run tasks as Linux processes with CPU and memory limits enforced by
-  cgroups v2, and rescheduling when a worker is lost.
-  Epochs and incarnations keep a worker that comes back from doing harm.
+- `mbctl submit`, `list`, `inspect`, `stop` and `workers`. Requests are deduplicated, so
+  they can be repeated across leader changes.
+- Placement by free CPU and memory, best fit or spread.
+- Tasks as Linux processes with CPU and memory limits enforced by cgroups v2. A task that
+  runs out of memory is killed as a whole, and `mbctl inspect` says why.
 - Raft without libraries: leader election with pre-vote and check-quorum, log
-  replication with fast conflict backtracking, persistence in a checksummed
-  write-ahead log, and snapshots with log compaction.
+  replication with fast conflict backtracking, a checksummed write-ahead log, snapshots
+  with log compaction, and InstallSnapshot.
 - A deterministic simulator that runs the production consensus, scheduling and worker
   code. It drops, delays, duplicates and reorders messages, cuts links in one or both
   directions, and crashes nodes and workers, also in the middle of I/O.
+
+Not included: changing the members of the control plane, authentication, container images,
+networking between tasks, priorities.
 
 ## Run it
 
@@ -28,7 +71,7 @@ You need Go on Linux with cgroups v2 and a systemd user session. Go 1.21 and lat
 `go.mod` by themselves.
 
 ```
-make demo              # 3 nodes and 3 workers; kill -9 a worker, then the leader
+make demo              # 3 nodes, 3 workers; run out of memory, kill -9 a worker, then the leader
 scripts/demo.sh 5      # the same with 5 nodes
 ```
 
@@ -69,39 +112,73 @@ reproduces it.
 
 ## Results
 
+All of these were measured on one laptop: Intel Core 7 150U (12 logical CPUs), 15 GiB
+RAM, WSL2 with Linux 6.18, ext4. All nodes share one disk and the loopback network, so
+treat the numbers as a baseline for this project and not as a prediction for a
+deployment. `make bench` and `make sweep SEEDS=10000 START=1` reproduce them.
+
 ### Fault tests
 
-10,000 simulator seeds of each workload pass (`make sweep SEEDS=10000 START=1`, 66 s on
-the laptop described below).
+10,000 simulator seeds of each workload pass.
 
-| Workload | Leaders elected | Node crashes | Partitions | Entries committed | Also |
-|---|---|---|---|---|---|
-| Raft with a key-value store | 60,854 | 149,633 | 131,628 | 425,572 | 329,936 completed client operations |
-| Scheduler with workers | 60,516 | 150,049 | 131,295 | 814,605 | 90,854 jobs, 186,952 processes, 28,804 worker crashes, 59,295 worker partitions |
+| Workload | Leaders elected | Node crashes | Partitions | Snapshots taken / received | Entries committed | Also |
+|---|---|---|---|---|---|---|
+| Raft with a key-value store | 64,929 | 157,519 | 131,741 | 123,599 / 11,763 | 396,696 | 300,257 completed client operations |
+| Scheduler with workers | 64,687 | 157,857 | 131,338 | 272,975 / 15,976 | 773,635 | 82,827 jobs, 171,439 processes, 28,780 worker crashes, 59,146 worker partitions |
 
 CI runs seeds 1 to 1,500 on every push, and a weekly job runs 20,000 random ones.
 
-Removing any one of 19 rules of the protocols makes at least one test fail;
-the [walkthrough](WALKTHROUGH.md#does-the-test-harness-work) has the details.
+Breaking any one of 32 rules on purpose makes at least one test fail. The simulator
+alone finds 26 of the 28 that concern it. The
+[walkthrough](WALKTHROUGH.md#does-the-test-harness-work) has the details.
 
-### Leader failover time
+### Resource limits
 
-Time from killing the leader until a client's write is committed again, over 100 kills
-per cluster size:
+From `make test-cgroups`, which also runs in CI:
+
+| Task | Limit | Result |
+|---|---|---|
+| Two busy loops | 0.2 cores | used 0.21 cores |
+| The same | 1.5 cores | used 1.51 cores |
+| Allocates 100 MiB | 200 MiB | succeeds |
+| The same | 50 MiB | killed: `out of memory: used more than 50MiB` |
+
+### Leader failover
+
+Time from killing the leader with SIGKILL until a client's write is committed again, over
+100 kills per cluster size:
 
 | Nodes | Min | Median | p95 | Max |
 |---|---|---|---|---|
-| 3 | 178 ms | 292 ms | 383 ms | 587 ms |
-| 5 | 193 ms | 284 ms | 390 ms | 535 ms |
+| 3 | 192 ms | 305 ms | 439 ms | 511 ms |
+| 5 | 175 ms | 245 ms | 365 ms | 513 ms |
 
-`make build && bin/failover -nodes 3 -trials 100` reproduces this. The tool ([cmd/failover](cmd/failover/main.go)) runs
-real `mbnode` processes on one machine and repeats: wait until all nodes agree, wait
-a random 0 to 200 ms, kill the leader with SIGKILL, and measure the time until a
-client that tries every survivor about once per millisecond gets a write committed.
-Then it restarts the killed node.
+Before each kill, all nodes agree and a random 0 to 200 ms pass. The client tries every
+survivor about once per millisecond. Heartbeats are sent every 50 ms and election timeouts
+are random in 200 to 400 ms, so most of the time goes into noticing the failure.
 
-Setup: Intel Core 7 150U laptop, WSL2 (Linux 6.18), ext4, loopback network, 50 ms
-heartbeats, election timeouts random in 200 to 400 ms. Appending 200 bytes with fsync
-took 2.2 ms at the median. All nodes share one disk and there is no real network, so
-treat the numbers as a baseline for this project and not as a prediction for a
-deployment.
+### Task recovery
+
+Time from killing a worker with SIGKILL until the control plane knows that its task runs
+on another worker, over 20 kills with 3 nodes and 3 workers:
+
+| Min | Median | p95 | Max |
+|---|---|---|---|
+| 2.62 s | 2.81 s | 3.02 s | 3.03 s |
+
+Workers send heartbeats every 500 ms and are given up after 3 s of silence. The silence is
+counted from the last heartbeat, so the time can be shorter than 3 s. Between the new
+placement and the report that the task runs, 13 ms passed (difference of the medians).
+
+### Placement throughput
+
+1,949 jobs per second (median of 5 runs with new clusters; 1,746 to 2,051), each run with
+5,000 jobs of one task, 64 clients that each wait for one answer before the next request, 3
+nodes and 100 workers. In the median run, a submission was acknowledged after 32 ms and its
+worker was told to start it after 80 ms (medians); by then both the job and its placement
+had been committed by a majority with fsync. The nodes are real processes. The workers
+speak the real protocol but only pretend to start tasks, so this measures the control plane
+and not how fast a laptop creates processes.
+
+Other programs used one to two cores during part of the failover runs. Two runs with 3 nodes
+had medians of 299 and 305 ms; the table shows the second.
