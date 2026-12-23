@@ -36,7 +36,15 @@ jobs:
       # test. random-seeds.yml explores new ones.
       - name: Seed sweep
         run: make sweep SEEDS=1500
+      # Runners have no systemd user session, which is what lets an ordinary user
+      # manage cgroups.
+      - name: Start a systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >>"$GITHUB_ENV"
+      - name: Resource limits are enforced
+        run: make test-cgroups
       - name: Demo
-        run: make demo
+        run: REQUIRE_CGROUPS=1 make demo
       - name: Generated protobuf code is fresh
         run: make proto-check

@@ -1,0 +1,13 @@
+Do not limit memory.
+
+--- a/internal/executor/cgroup.go
++++ b/internal/executor/cgroup.go
+@@ -87,7 +87,7 @@
+ 	quota := max(limit.CPUMilli*cpuPeriod/1000, minCPUQuota)
+ 	for _, c := range []struct{ file, value string }{
+ 		{"cpu.max", fmt.Sprintf("%d %d", quota, cpuPeriod)},
+-		{"memory.max", strconv.FormatInt(limit.MemoryBytes, 10)},
++		{"memory.max", "max"},
+ 		// If memory runs out, end the whole task instead of one of its processes.
+ 		{"memory.oom.group", "1"},
+ 		// Swap would let a task exceed its limit.

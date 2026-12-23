@@ -70,7 +70,7 @@ A worker that misses heartbeats for 3 seconds is declared lost and its tasks are
 
 Resources of a task are released only when its worker reports that all its processes are gone, or when the worker is lost. So a worker never runs more than it offered, even while tasks are being stopped.
 
-If an agent crashes, its processes keep running. The next agent on the same directory kills them before it registers.
+If an agent crashes, its processes keep running. The next agent on the same directory kills them before it registers. It finds them by the path of their cgroup, which is recorded in the directory.
 
 ## Client requests
 
@@ -78,7 +78,19 @@ Submit and stop carry a session and a sequence number. The state machine remembe
 
 ## Isolation
 
-Tasks are Linux processes limited with cgroups v2. Development on macOS or Windows runs workers inside Docker or a Linux VM.
+Tasks are Linux processes limited with cgroups v2. Each execution has its own cgroup:
+
+| Setting | Effect |
+|---|---|
+| `cpu.max` | At most the requested CPU time in every 100 ms. The task is slowed down, not killed. The kernel's minimum is 0.01 cores |
+| `memory.max`, `memory.swap.max` = 0 | A task that needs more memory than it asked for is killed |
+| `memory.oom.group` | The kernel then kills the whole task and not only one of its processes. The exit reason says so |
+
+The process is created inside the cgroup, so it is limited from its first instruction. Processes cannot leave the cgroup, so stopping a task reaches all of them.
+
+The worker needs a cgroup that is delegated to it, for example from `systemd-run --user --scope -p Delegate=yes`, and no root rights. Without one it refuses to start, unless `-isolation none` says that limits need not hold.
+
+Development on macOS or Windows runs workers inside a Linux VM.
 
 ## Milestones
 

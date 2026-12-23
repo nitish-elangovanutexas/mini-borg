@@ -1,0 +1,13 @@
+Leave the cgroup of a crashed worker running.
+
+--- a/internal/executor/cgroup.go
++++ b/internal/executor/cgroup.go
+@@ -174,7 +174,7 @@
+ 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+ 		return fmt.Errorf("executor: %w", err)
+ 	}
+-	if filepath.Base(string(old)) == name {
++	if filepath.Base(string(old)) == name && false {
+ 		if n, err := cgroup(old).counter("cgroup.events", "populated"); err == nil && n > 0 {
+ 			slog.Info("killing processes of an earlier worker", "cgroup", string(old))
+ 		}

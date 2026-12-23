@@ -6,7 +6,7 @@ plan and WALKTHROUGH.md for why things are the way they are.
 ## Status
 
 Milestones 1 (Raft under fault tests) and 2 (scheduler, workers, `mbctl`) are
-complete. Milestone 3: snapshots are done; cgroups and benchmarks are not.
+complete. Milestone 3: snapshots and cgroups are done; benchmarks are not.
 
 ## Commands
 
@@ -18,6 +18,7 @@ complete. Milestone 3: snapshots are done; cgroups and benchmarks are not.
 | `make replay LOAD=cluster SEED=42` | Replay one seed with a full trace; `LOAD` is `raft` or `cluster` |
 | `scripts/random-sweep.sh 20000` | Sweep from a random first seed; runs weekly in CI |
 | `make mutation` | Break the code on purpose; every mutation must be caught |
+| `make test-cgroups` | Prove that CPU and memory limits are enforced; needs a systemd user session |
 | `make lint` | gofmt, vet, staticcheck |
 | `make proto` | Regenerate protobuf code (downloads the pinned protoc) |
 | `make demo` | 3 local nodes and 3 workers; kill a worker and the leader |
@@ -37,13 +38,13 @@ One test: `go test ./internal/raft -run TestFigure8`.
 | `internal/scheduler` | Placement: a pure function of the state |
 | `internal/controller` | What the leader does: place, record reports, expire workers. No goroutines |
 | `internal/agent` | Worker protocol. `Agent` is synchronous, `Run` adds goroutines and streams |
-| `internal/executor` | Runs tasks as Linux processes |
+| `internal/executor` | Runs tasks as Linux processes in cgroups (`cgroup.go`) |
 | `internal/server`, `internal/client` | gRPC APIs, both ends; `internal/wire` converts types |
 | `internal/sim` | Deterministic simulator, for tests only. `world.go` has nodes, network and faults; workloads are `raft` (`kv.go`, `client.go`) and `cluster` (`cluster.go`, `worker.go`) |
 | `proto/raftpb`, `proto/clusterpb` | Protobuf schemas and generated code |
 | `cmd/mbnode`, `cmd/mbworker`, `cmd/mbctl` | Control plane node, worker agent, job CLI |
 | `cmd/raftctl`, `cmd/failover` | Raft inspection, measurement |
-| `test/mutations/<workload>` | Patches used by `make mutation` |
+| `test/mutations/<workload>` | Patches used by `make mutation`; `executor` has no simulator workload |
 | `tools` | Separate module that pins developer tools |
 
 ## Invariants
@@ -75,7 +76,9 @@ Breaking one of these is a correctness bug even if the tests pass.
 14. A snapshot covers only applied entries and contains everything that affects later
     commands, including client sessions. A follower never installs one at or below its
     commit index, and keeps the entries after it if its log matches.
-15. A new log file gets its name only after its contents are durable, and nothing is
+15. A task's process is created inside its cgroup, never moved there. Its end is
+    reported only when the cgroup is empty.
+16. A new log file gets its name only after its contents are durable, and nothing is
     acknowledged before the directory is synced. A damaged first frame is corruption.
 
 ## Conventions

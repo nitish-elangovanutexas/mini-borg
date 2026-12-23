@@ -17,6 +17,10 @@ test: ## Run all tests, including a small seed sweep
 race: ## Run all tests under the race detector
 	go test -race ./...
 
+.PHONY: test-cgroups
+test-cgroups: ## Prove that CPU and memory limits are enforced; needs a delegated cgroup
+	MINI_BORG_CGROUP_TESTS=1 go test -count=1 -v -exec "$(CURDIR)/scripts/with-cgroup.sh" ./internal/executor
+
 .PHONY: lint
 lint: ## gofmt, vet, staticcheck, and no simulator code in binaries
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; echo "run gofmt"; exit 1; }
@@ -54,7 +58,7 @@ failover: build ## Measure leader failover time
 	bin/failover
 
 .PHONY: check
-check: build lint race proto-check
+check: build lint race test-cgroups proto-check
 	$(MAKE) sweep SEEDS=1500
 
 .PHONY: help

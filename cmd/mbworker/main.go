@@ -30,14 +30,15 @@ func main() {
 	memory := flag.String("memory", "", "memory to offer, for example 4GiB (default: all)")
 	heartbeat := flag.Duration("heartbeat", agent.DefaultHeartbeat, "interval between reports")
 	grace := flag.Duration("grace", executor.DefaultGrace, "time between SIGTERM and SIGKILL when a task is stopped")
+	isolation := flag.String("isolation", "cgroup", "how limits are enforced: cgroup, or none to not enforce them")
 	flag.Parse()
-	if err := run(*name, *peers, *dir, *cpu, *memory, *heartbeat, *grace); err != nil {
+	if err := run(*name, *peers, *dir, *cpu, *memory, *isolation, *heartbeat, *grace); err != nil {
 		slog.Error("exiting", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(name, peerList, dir, cpu, memory string, heartbeat, grace time.Duration) (err error) {
+func run(name, peerList, dir, cpu, memory, isolation string, heartbeat, grace time.Duration) (err error) {
 	if err := cluster.ValidateWorkerName(name); err != nil {
 		return err
 	}
@@ -46,6 +47,17 @@ func run(name, peerList, dir, cpu, memory string, heartbeat, grace time.Duration
 	}
 	if heartbeat <= 0 {
 		return errors.New("-heartbeat must be positive")
+	}
+	var cgroup string
+	switch isolation {
+	case "cgroup":
+		if cgroup, err = executor.OwnCgroup(); err != nil {
+			return fmt.Errorf("%w; start the worker with `systemd-run --user --scope -p Delegate=yes mbworker ...`, or use -isolation none to run tasks without limits", err)
+		}
+	case "none":
+		slog.Warn("CPU and memory limits are not enforced")
+	default:
+		return fmt.Errorf("unknown -isolation %q", isolation)
 	}
 	capacity, err := capacity(cpu, memory)
 	if err != nil {
@@ -60,7 +72,7 @@ func run(name, peerList, dir, cpu, memory string, heartbeat, grace time.Duration
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Close()) }()
-	exec, err := executor.New(executor.Config{Dir: dir, Grace: grace})
+	exec, err := executor.New(executor.Config{Dir: dir, Grace: grace, Cgroup: cgroup})
 	if err != nil {
 		return err
 	}
