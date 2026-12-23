@@ -1,0 +1,687 @@
+// Package sim is a deterministic simulator for the Raft implementation. It is
+// only for tests; no binary may import it.
+//
+// One goroutine runs a whole cluster in virtual time. Every node runs the
+// production driver (node.Replica), core and write-ahead log; only the network,
+// the disk below the log and the clock are simulated. All randomness comes from
+// one seeded generator, so a seed identifies an execution completely.
+//
+// A run has two phases. During the chaos phase, faults and clients act at random
+// and safety is checked after every event. Then all faults stop, and the cluster
+// must elect a leader, commit a new command and converge. Finally the clients'
+// history is checked for linearizability.
+package sim
+
+import (
+	"container/heap"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"runtime/debug"
+	"slices"
+
+	"github.com/nitish-elangovanutexas/mini-borg/internal/node"
+	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
+	"github.com/nitish-elangovanutexas/mini-borg/internal/wal"
+)
+
+// Virtual time is in microseconds.
+const (
+	ms     = int64(1000)
+	second = 1000 * ms
+
+	chaosDuration = 8 * second
+	// recoveryLimit is generous: it allows for many split votes in a row.
+	recoveryLimit = 20 * second
+
+	tickInterval   = 10 * ms
+	electionTicks  = 20
+	heartbeatTicks = 5
+)
+
+// Options are the fault settings of a run. They are derived from the seed, and
+// each run enables only some faults: a schedule with everything enabled rarely
+// gets far enough to reach deep states.
+type Options struct {
+	Nodes         int
+	MaxEntries    int // per append message
+	Drop          float64
+	Duplicate     float64
+	MaxDelay      int64 // usual one-way delay bound
+	Straggle      float64
+	FlushDelay    int64 // bound on how long inputs are batched before I/O
+	Crashes       bool
+	Partitions    bool
+	FaultInterval int64
+	// ElectionCrash is the chance that a node loses power shortly after it was
+	// elected, or right after it granted a vote. Random timing almost never hits
+	// these windows, and they are where the commit rule and vote persistence
+	// matter.
+	ElectionCrash float64
+}
+
+func randomOptions(rng *rand.Rand) Options {
+	maybe := func(p, limit float64) float64 {
+		if rng.Float64() < p {
+			return rng.Float64() * limit
+		}
+		return 0
+	}
+	return Options{
+		Nodes:         3 + 2*rng.IntN(2),
+		MaxEntries:    []int{1, 2, 8, 64}[rng.IntN(4)],
+		Drop:          maybe(0.6, 0.25),
+		Duplicate:     maybe(0.6, 0.25),
+		MaxDelay:      []int64{2 * ms, 20 * ms, 100 * ms}[rng.IntN(3)],
+		Straggle:      maybe(0.5, 0.1),
+		FlushDelay:    rng.Int64N(4) * ms,
+		Crashes:       rng.IntN(4) != 0,
+		Partitions:    rng.IntN(4) != 0,
+		FaultInterval: 50*ms + rng.Int64N(600*ms),
+		ElectionCrash: maybe(0.5, 0.6),
+	}
+}
+
+// Stats counts what happened, to show that runs reach interesting states.
+type Stats struct {
+	Events, Leaders, Committed           int
+	Crashes, CrashesDuringIO, TornWrites int
+	Partitions, OneWayPartitions         int
+	Delivered, Dropped, Duplicated       int
+	Truncations                          int // counts only logs that got shorter
+	OpsCompleted, OpsUnknown             int
+	OpsRejected                          int
+}
+
+func (s *Stats) add(o Stats) {
+	s.Events += o.Events
+	s.Leaders += o.Leaders
+	s.Committed += o.Committed
+	s.Crashes += o.Crashes
+	s.CrashesDuringIO += o.CrashesDuringIO
+	s.TornWrites += o.TornWrites
+	s.Partitions += o.Partitions
+	s.OneWayPartitions += o.OneWayPartitions
+	s.Delivered += o.Delivered
+	s.Dropped += o.Dropped
+	s.Duplicated += o.Duplicated
+	s.Truncations += o.Truncations
+	s.OpsCompleted += o.OpsCompleted
+	s.OpsUnknown += o.OpsUnknown
+	s.OpsRejected += o.OpsRejected
+}
+
+// noClient marks the command that probes recovery, which no client issued.
+const noClient = -1
+
+// World is one simulated cluster with its clients.
+type World struct {
+	opts  Options
+	rng   *rand.Rand
+	now   int64
+	queue eventQueue
+	seq   uint64
+
+	nodes     []*simNode
+	cut       [][]bool // cut[from][to]: the directed link is down
+	quiescing bool     // the chaos phase is over
+
+	check     *checker
+	ops       []*operation
+	lastValue map[string]string // last value any client saw, for useful CAS
+	stats     Stats
+	err       error
+	trace     func(string)
+}
+
+type simNode struct {
+	w       *World
+	id      raft.NodeID
+	disk    disk
+	replica *node.Replica // nil while crashed
+	store   *kvStore
+	applied []raft.Index // commands applied by this incarnation
+	ledTerm raft.Term    // latest term this node was seen leading
+	checked checkedState // what the checker last saw of this node
+
+	incarnation  int
+	tick         int64 // this incarnation's tick length; clocks drift
+	flushPending bool
+	// ioBudget, if positive, is the number of I/O operations until the node
+	// loses power. dead is set at that moment; the process notices only when an
+	// operation fails, but nothing it does in between may have any effect.
+	ioBudget int
+	dead     bool
+}
+
+// Run executes one seed. trace, if not nil, receives a line per event.
+func Run(seed uint64, trace func(string)) (stats Stats, err error) {
+	rng := rand.New(rand.NewPCG(seed, 0))
+	w := &World{
+		opts:      randomOptions(rng),
+		rng:       rng,
+		check:     newChecker(),
+		lastValue: map[string]string{},
+		trace:     trace,
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			stats, err = w.stats, fmt.Errorf("at %dus: panic: %v\n%s", w.now, p, debug.Stack())
+		}
+	}()
+	w.tracef("options %+v", w.opts)
+	w.start()
+	err = w.run()
+	w.stats.Leaders = len(w.check.leaders)
+	w.stats.Committed = len(w.check.committed)
+	return w.stats, err
+}
+
+func (w *World) start() {
+	for i := range w.opts.Nodes {
+		n := &simNode{w: w, id: raft.NodeID(i + 1)}
+		n.disk.failing = n.spendIO
+		w.nodes = append(w.nodes, n)
+		w.cut = append(w.cut, make([]bool, w.opts.Nodes))
+	}
+	for _, n := range w.nodes {
+		n.start()
+	}
+	for i := range 4 {
+		c := &client{w: w, id: i + 1, target: raft.NodeID(1 + w.rng.IntN(w.opts.Nodes))}
+		c.think()
+	}
+	if w.opts.Crashes || w.opts.Partitions {
+		w.scheduleFault()
+	}
+}
+
+func (w *World) run() error {
+	if err := w.runUntil(chaosDuration, func() bool { return false }); err != nil {
+		return err
+	}
+	w.stopFaults()
+
+	// Liveness: with a healthy network the cluster must accept a new command and
+	// all nodes must reach the same state.
+	accepted := false
+	w.proposeUntilAccepted(&accepted)
+	recovered := func() bool { return accepted && w.converged() }
+	if err := w.runUntil(w.now+recoveryLimit, recovered); err != nil {
+		return err
+	}
+	if !recovered() {
+		return fmt.Errorf("liveness: no recovery within %ds after faults stopped (command accepted: %v): %s",
+			recoveryLimit/second, accepted, w.describe())
+	}
+	for _, n := range w.nodes[1:] {
+		if !maps.Equal(n.store.data, w.nodes[0].store.data) {
+			return fmt.Errorf("nodes 1 and %d applied the same log but hold different data", n.id)
+		}
+	}
+	return w.checkLinearizable()
+}
+
+func (w *World) runUntil(deadline int64, stop func() bool) error {
+	for len(w.queue) > 0 && w.queue[0].at <= deadline && !stop() {
+		e := heap.Pop(&w.queue).(event)
+		w.now = e.at
+		w.stats.Events++
+		e.run()
+		if w.err != nil {
+			return fmt.Errorf("at %dus: %w", w.now, w.err)
+		}
+	}
+	return nil
+}
+
+func (w *World) stopFaults() {
+	w.quiescing = true
+	w.tracef("faults stop")
+	for from := range w.cut {
+		clear(w.cut[from])
+	}
+	for _, n := range w.nodes {
+		n.ioBudget = 0
+		if n.replica == nil {
+			n.start()
+		}
+	}
+}
+
+func (w *World) proposeUntilAccepted(accepted *bool) {
+	if *accepted {
+		return
+	}
+	for _, n := range w.nodes {
+		if n.replica != nil && n.replica.Status().Role == raft.Leader {
+			in := kvInput{Op: noClient, Kind: opPut, Key: "final", Value: "done"}
+			w.propose(n, in.encode(), func(res node.Result) {
+				if res.Err == nil {
+					*accepted = true
+				}
+			})
+		}
+	}
+	w.after(100*ms, func() { w.proposeUntilAccepted(accepted) })
+}
+
+func (w *World) converged() bool {
+	first := w.nodes[0].replica.Status()
+	for _, n := range w.nodes {
+		st := n.replica.Status()
+		if st.Applied != st.LastIndex || st.Applied != first.Applied || st.Term != first.Term {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *World) describe() string {
+	var s string
+	for _, n := range w.nodes {
+		if n.replica != nil {
+			s += fmt.Sprintf("\n  %+v", n.replica.Status())
+		}
+	}
+	return s
+}
+
+func (w *World) fail(err error) {
+	if w.err == nil {
+		w.err = err
+	}
+}
+
+func (w *World) tracef(format string, args ...any) {
+	if w.trace != nil {
+		w.trace(fmt.Sprintf("%9dus  ", w.now) + fmt.Sprintf(format, args...))
+	}
+}
+
+// between returns a random duration in [lo, hi].
+func (w *World) between(lo, hi int64) int64 { return lo + w.rng.Int64N(hi-lo+1) }
+
+func (w *World) chance(p float64) bool { return p > 0 && w.rng.Float64() < p }
+
+// Nodes.
+
+func (n *simNode) start() {
+	n.incarnation++
+	n.dead = false
+	n.flushPending = false
+	n.applied = nil
+	n.store = &kvStore{data: map[string]string{}}
+	n.tick = n.w.between(tickInterval*8/10, tickInterval*12/10)
+
+	log, err := wal.New(n.disk.open())
+	if err != nil {
+		if errors.Is(err, errPowerLoss) {
+			n.crash()
+			return
+		}
+		n.w.fail(fmt.Errorf("node %d cannot recover: %w", n.id, err))
+		return
+	}
+	var peers []raft.NodeID
+	for _, p := range n.w.nodes {
+		peers = append(peers, p.id)
+	}
+	n.replica, err = node.NewReplica(raft.Config{
+		ID:                   n.id,
+		Peers:                peers,
+		ElectionTicks:        electionTicks,
+		HeartbeatTicks:       heartbeatTicks,
+		MaxEntriesPerMessage: n.w.opts.MaxEntries,
+		Rand:                 rand.New(rand.NewPCG(n.w.rng.Uint64(), 0)),
+	}, log, n, n)
+	if err != nil {
+		n.w.fail(fmt.Errorf("node %d cannot start: %w", n.id, err))
+		return
+	}
+	n.w.tracef("node %d starts: %+v", n.id, n.replica.Status())
+	n.observe()
+	n.scheduleTick(n.incarnation)
+}
+
+func (n *simNode) scheduleTick(incarnation int) {
+	n.w.after(n.tick, func() {
+		if n.replica == nil || n.incarnation != incarnation {
+			return
+		}
+		n.input(func(r *node.Replica) { r.Tick() })
+		n.scheduleTick(incarnation)
+	})
+}
+
+// input runs one input against a live replica, checks the result and arranges
+// for a flush. Inputs that arrive before the flush share it.
+func (n *simNode) input(f func(*node.Replica)) {
+	f(n.replica)
+	n.observe()
+	if n.flushPending {
+		return
+	}
+	n.flushPending = true
+	incarnation := n.incarnation
+	n.w.after(n.w.between(0, n.w.opts.FlushDelay), func() {
+		if n.replica != nil && n.incarnation == incarnation {
+			n.flushPending = false
+			n.flush()
+		}
+	})
+}
+
+func (n *simNode) flush() {
+	err := n.replica.Flush()
+	switch {
+	case n.dead:
+		n.w.stats.CrashesDuringIO++
+		n.crash()
+	case err != nil:
+		n.w.fail(fmt.Errorf("node %d: %w", n.id, err))
+	default:
+		n.observe()
+		if err := checkApplied(n.replica.Status(), n.replica.Entries(), n.applied); err != nil {
+			n.w.fail(err)
+		}
+	}
+}
+
+// checkedState identifies the inputs of a check. Log entries are immutable, so
+// the same slice of the same length has the same content.
+type checkedState struct {
+	status    raft.Status
+	first     *raft.Entry
+	committed int // cluster-wide
+}
+
+func (n *simNode) observe() {
+	st, log := n.replica.Status(), n.replica.Entries()
+	now := checkedState{status: st, committed: len(n.w.check.committed)}
+	if len(log) > 0 {
+		now.first = &log[0]
+	}
+	if now == n.checked {
+		return // most ticks change nothing
+	}
+	if n.checked.status.LastIndex > st.LastIndex {
+		n.w.stats.Truncations++
+	}
+	n.checked = now
+	if err := n.w.check.observe(st, log); err != nil {
+		n.w.fail(err)
+	}
+	if st.Role == raft.Leader && st.Term > n.ledTerm {
+		n.ledTerm = st.Term
+		n.w.tracef("node %d leads term %d", n.id, st.Term)
+		if !n.w.quiescing && n.w.chance(n.w.opts.ElectionCrash) {
+			n.ioBudget = 1 + n.w.rng.IntN(20)
+		}
+	}
+}
+
+// spendIO counts one I/O operation and reports whether the power is off.
+func (n *simNode) spendIO() bool {
+	if n.ioBudget > 0 {
+		n.ioBudget--
+		if n.ioBudget == 0 {
+			n.dead = true
+		}
+	}
+	return n.dead
+}
+
+func (n *simNode) crash() {
+	torn := n.disk.crash(n.w.rng)
+	n.w.stats.Crashes++
+	if torn {
+		n.w.stats.TornWrites++
+	}
+	n.w.tracef("node %d crashes (unsynced data left: %v)", n.id, torn)
+	n.replica = nil
+	n.checked = checkedState{}
+	n.dead = false
+	n.ioBudget = 0
+
+	// Quick restarts matter: they return a node to an election it already took
+	// part in, which is when a forgotten vote does harm.
+	downtime := n.w.between(0, 1500*ms)
+	if n.w.rng.IntN(2) == 0 {
+		downtime = n.w.between(0, 5*ms)
+	}
+	n.w.after(downtime, func() {
+		if n.replica == nil {
+			n.start()
+		}
+	})
+}
+
+// Apply implements node.StateMachine.
+func (n *simNode) Apply(e raft.Entry) any {
+	if err := n.w.check.onApply(n.id, e); err != nil {
+		n.w.fail(err)
+	}
+	n.applied = append(n.applied, e.Index)
+	in, out := n.store.apply(e)
+	if in.Op != noClient {
+		if op := n.w.ops[in.Op]; !op.applied {
+			op.applied, op.appliedAt = true, n.w.now
+		}
+	}
+	return out
+}
+
+// propose hands a client request to a node. Requests to a crashed node are lost,
+// and so are responses that a node produces after its power failed.
+func (w *World) propose(n *simNode, data []byte, done func(node.Result)) {
+	if n.replica == nil {
+		return
+	}
+	n.input(func(r *node.Replica) {
+		err := r.Propose(data, func(res node.Result) {
+			if !n.dead {
+				done(res)
+			}
+		})
+		if err != nil {
+			done(node.Result{Err: err})
+		}
+	})
+}
+
+// Network.
+
+// Send implements node.Transport.
+func (n *simNode) Send(m raft.Message) {
+	if n.spendIO() {
+		return
+	}
+	w := n.w
+	if m.Type == raft.MsgVoteResponse && !m.Reject && !w.quiescing && w.chance(w.opts.ElectionCrash) {
+		n.dead = true // after this message leaves
+	}
+	if w.cut[m.From-1][m.To-1] || (!w.quiescing && w.chance(w.opts.Drop)) {
+		w.stats.Dropped++
+		w.tracef("lost      %s", messageTrace(m))
+		return
+	}
+	w.deliverLater(m)
+	if !w.quiescing && w.chance(w.opts.Duplicate) {
+		w.stats.Duplicated++
+		w.deliverLater(m)
+	}
+}
+
+// deliverLater delivers m after a random delay. Messages overtake each other,
+// and stragglers can arrive long after a partition healed or a leader changed.
+func (w *World) deliverLater(m raft.Message) {
+	delay := w.between(100, w.opts.MaxDelay)
+	if !w.quiescing && w.chance(w.opts.Straggle) {
+		delay = w.between(w.opts.MaxDelay, 1500*ms)
+	}
+	w.after(delay, func() {
+		n := w.nodes[m.To-1]
+		if n.replica == nil {
+			w.stats.Dropped++
+			return
+		}
+		w.stats.Delivered++
+		w.tracef("delivered %s", messageTrace(m))
+		n.input(func(r *node.Replica) { r.Step(m) })
+	})
+}
+
+// messageTrace formats a message only when a trace line is actually printed.
+type messageTrace raft.Message
+
+func (m messageTrace) String() string {
+	s := fmt.Sprintf("%d->%d %v term=%d prev=%d/%d", m.From, m.To, m.Type, m.Term, m.Prev.Index, m.Prev.Term)
+	switch m.Type {
+	case raft.MsgAppend:
+		var ids []raft.EntryID
+		for _, e := range m.Entries {
+			ids = append(ids, e.ID())
+		}
+		return s + fmt.Sprintf(" entries=%v commit=%d", ids, m.Commit)
+	case raft.MsgAppendResponse:
+		return s + fmt.Sprintf(" reject=%v match=%d conflict=%v", m.Reject, m.Match, m.Conflict)
+	default:
+		return s + fmt.Sprintf(" reject=%v", m.Reject)
+	}
+}
+
+// Faults.
+
+func (w *World) scheduleFault() {
+	w.after(w.between(0, 2*w.opts.FaultInterval), func() {
+		if w.quiescing {
+			return
+		}
+		if w.opts.Crashes && (!w.opts.Partitions || w.rng.IntN(2) == 0) {
+			w.injectCrash()
+		} else {
+			w.injectPartition()
+		}
+		w.scheduleFault()
+	})
+}
+
+// victim picks a node, favouring leaders because their failures matter most.
+func (w *World) victim() *simNode {
+	if w.rng.IntN(2) == 0 {
+		var leaders []*simNode
+		for _, n := range w.nodes {
+			if n.replica != nil && n.replica.Status().Role == raft.Leader {
+				leaders = append(leaders, n)
+			}
+		}
+		if len(leaders) > 0 {
+			return leaders[w.rng.IntN(len(leaders))]
+		}
+	}
+	return w.nodes[w.rng.IntN(len(w.nodes))]
+}
+
+func (w *World) injectCrash() {
+	n := w.victim()
+	if n.replica == nil || n.ioBudget > 0 {
+		return
+	}
+	if w.rng.IntN(3) == 0 {
+		n.crash()
+		return
+	}
+	// Lose power in the middle of upcoming I/O: during a write, between write
+	// and sync, between sync and send, or after only some sends.
+	n.ioBudget = 1 + w.rng.IntN(8)
+}
+
+func (w *World) injectPartition() {
+	for from := range w.cut {
+		clear(w.cut[from])
+	}
+	n := len(w.nodes)
+	cutBetween := func(side func(int) bool, bothWays bool) {
+		for from := range n {
+			for to := range n {
+				if side(from) && !side(to) {
+					w.cut[from][to] = true
+					w.cut[to][from] = w.cut[to][from] || bothWays
+				}
+			}
+		}
+	}
+	victim := int(w.victim().id - 1)
+	switch w.rng.IntN(5) {
+	case 0: // heal
+		w.tracef("partition heals")
+		return
+	case 1: // isolate one node
+		cutBetween(func(i int) bool { return i == victim }, true)
+	case 2: // split into two groups
+		group := make([]bool, n)
+		for i := range group {
+			group[i] = w.rng.IntN(2) == 0
+		}
+		cutBetween(func(i int) bool { return group[i] }, true)
+	case 3: // one node can only receive, or can only send
+		w.stats.OneWayPartitions++
+		if w.rng.IntN(2) == 0 {
+			cutBetween(func(i int) bool { return i == victim }, false)
+		} else {
+			cutBetween(func(i int) bool { return i != victim }, false)
+		}
+	case 4: // random directed links fail
+		w.stats.OneWayPartitions++
+		for from := range n {
+			for to := range n {
+				w.cut[from][to] = from != to && w.rng.IntN(3) == 0
+			}
+		}
+	}
+	w.stats.Partitions++
+	w.tracef("partition: cut links %v", w.cutLinks())
+}
+
+func (w *World) cutLinks() []string {
+	var links []string
+	for from := range w.cut {
+		for to, cut := range w.cut[from] {
+			if cut {
+				links = append(links, fmt.Sprintf("%d->%d", from+1, to+1))
+			}
+		}
+	}
+	return slices.Clip(links)
+}
+
+// Events.
+
+type event struct {
+	at  int64
+	seq uint64 // breaks ties in scheduling order
+	run func()
+}
+
+type eventQueue []event
+
+func (q eventQueue) Len() int { return len(q) }
+func (q eventQueue) Less(i, j int) bool {
+	return q[i].at < q[j].at || (q[i].at == q[j].at && q[i].seq < q[j].seq)
+}
+func (q eventQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *eventQueue) Push(x any)   { *q = append(*q, x.(event)) }
+func (q *eventQueue) Pop() any {
+	old := *q
+	e := old[len(old)-1]
+	old[len(old)-1] = event{}
+	*q = old[:len(old)-1]
+	return e
+}
+
+func (w *World) after(d int64, run func()) {
+	w.seq++
+	heap.Push(&w.queue, event{at: w.now + d, seq: w.seq, run: run})
+}
