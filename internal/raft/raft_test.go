@@ -40,27 +40,33 @@ func TestProposeOnFollower(t *testing.T) {
 
 // TestFigure8 replays Figure 8 of the Raft paper from state (c): S1 leads term
 // 4 and has just copied an entry of term 2 to a majority, while S5 holds a
-// conflicting entry of term 3.
+// conflicting entry of term 3. Unlike in the paper, S2 receives the old entry
+// only now, together with S3, so that S1 sees both acknowledge it.
 func TestFigure8(t *testing.T) {
 	setup := func(t *testing.T) *cluster {
 		c := newClusterFrom(t, 1 /* so old entries travel without the no-op */, []PersistentState{
 			state(3, 0, 1, 2),
-			state(3, 5, 1, 2),
+			state(3, 5, 1),
 			state(3, 5, 1),
 			state(3, 5, 1),
 			state(3, 5, 1, 3),
 		})
 		// S4 and S5 are unreachable, and the no-op of term 4 is lost whenever the
-		// receiver could store it. S3 may see it once: it is still missing entry
-		// 2, so it rejects the message, which is how S1 learns to send entry 2.
+		// receiver could store it. S2 and S3 each see it once: they still miss
+		// entry 2, so they reject it, which is how S1 learns to send entry 2.
 		c.drop = func(m Message) bool {
 			storesNoop := len(m.Entries) > 0 && m.Entries[0].Term == 4 && len(c.nodes[m.To].Entries()) == 2
 			return m.From >= 4 || m.To >= 4 || storesNoop
 		}
 		c.elect(1)
 		c.requireTerms(1, 1, 2, 4)
-		c.requireTerms(2, 1, 2)
-		c.requireTerms(3, 1, 2)
+		for _, id := range []NodeID{2, 3} {
+			c.requireTerms(id, 1, 2)
+			// Without this the test could pass because S1 never saw a majority.
+			if got := c.nodes[1].progress[id].match; got != 2 {
+				t.Fatalf("precondition: S1 knows S%d matches up to %d, want 2", id, got)
+			}
+		}
 		return c
 	}
 
