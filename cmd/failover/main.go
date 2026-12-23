@@ -204,7 +204,9 @@ func (c *cluster) kill(id raft.NodeID) {
 func freeAddresses(n int) (map[raft.NodeID]string, error) {
 	peers := map[raft.NodeID]string{}
 	for i := range n {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
+		// Not 127.0.0.1, where an outgoing connection could take the port of a node
+		// while it is down.
+		l, err := net.Listen("tcp", "127.0.0.2:0")
 		if err != nil {
 			return nil, err
 		}
