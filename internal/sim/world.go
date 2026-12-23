@@ -87,6 +87,7 @@ func randomOptions(rng *rand.Rand) Options {
 type Stats struct {
 	Events, Leaders, Committed           int
 	Crashes, CrashesDuringIO, TornWrites int
+	CrashesDuringRecovery                int
 	Partitions, OneWayPartitions         int
 	Delivered, Dropped, Duplicated       int
 	Truncations                          int // counts only logs that got shorter
@@ -100,6 +101,7 @@ func (s *Stats) add(o Stats) {
 	s.Committed += o.Committed
 	s.Crashes += o.Crashes
 	s.CrashesDuringIO += o.CrashesDuringIO
+	s.CrashesDuringRecovery += o.CrashesDuringRecovery
 	s.TornWrites += o.TornWrites
 	s.Partitions += o.Partitions
 	s.OneWayPartitions += o.OneWayPartitions
@@ -315,9 +317,15 @@ func (n *simNode) start() {
 	n.store = &kvStore{data: map[string]string{}}
 	n.tick = n.w.between(tickInterval*8/10, tickInterval*12/10)
 
+	// Sometimes lose power again during recovery or soon after it. Recovery
+	// itself writes when it discards a torn frame.
+	if n.w.opts.Crashes && !n.w.quiescing && n.w.rng.IntN(8) == 0 {
+		n.ioBudget = 1 + n.w.rng.IntN(3)
+	}
 	log, err := wal.New(n.disk.open())
 	if err != nil {
 		if errors.Is(err, errPowerLoss) {
+			n.w.stats.CrashesDuringRecovery++
 			n.crash()
 			return
 		}
