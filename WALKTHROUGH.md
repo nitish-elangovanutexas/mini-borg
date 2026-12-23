@@ -1,8 +1,9 @@
 # Walkthrough
 
-How the Raft layer works, why it is built this way, and what went wrong on the way.
+How the system works, why it is built this way, and what went wrong on the way.
 
 - [Life of a write](#life-of-a-write)
+- [Life of a job](#life-of-a-job)
 - [Design decisions](#design-decisions)
 - [Does the test harness work?](#does-the-test-harness-work)
 - [Bugs that really happened](#bugs-that-really-happened)
@@ -10,8 +11,9 @@ How the Raft layer works, why it is built this way, and what went wrong on the w
 
 ## Life of a write
 
-1. A client calls `Propose` on the leader. `internal/server/server.go` passes it
-   to `Node.Propose` in `internal/node/node.go`, which hands it to the event loop.
+1. A request reaches the leader. `replicate` in `internal/server/server.go` passes a
+   command to `Node.Propose` in `internal/node/node.go`, which hands it to the event
+   loop.
 2. `Raft.Propose` appends an entry to the in-memory log and creates one
    `MsgAppend` per follower. No I/O has happened yet.
 3. `Replica.Flush` in `internal/node/replica.go` takes the outputs as a `Ready`,
@@ -24,7 +26,31 @@ How the Raft layer works, why it is built this way, and what went wrong on the w
    state machine and answers the client.
 7. Followers learn the new commit index from the next append or heartbeat.
 
+## Life of a job
+
+1. `mbctl submit` opens a session and sends the job with a sequence number. If the
+   leader changes before the answer arrives, the client repeats the same request.
+2. The job is a command in the log. `submit` in `internal/cluster/state.go` creates
+   its tasks as pending on every replica.
+3. The leader's controller notices the change and calls `scheduler.Plan`. The plan is
+   proposed as another command.
+4. When it commits, `place` checks each placement against the state as it is now, and
+   raises the task's epoch. A placement that no longer fits is dropped, and the task
+   is planned again.
+5. `Connect` in `internal/server/worker.go` sees the new state and sends the worker its
+   complete list of assignments with the state's version.
+6. `Agent.Handle` in `internal/agent/agent.go` starts what is new. The executor runs
+   the command in its own process group.
+7. The worker reports that the task runs, and later how it ended. The controller
+   proposes only what is news. `report` in `state.go` accepts it if the epoch is
+   current, and releases the resources.
+
+If the worker goes silent, the controller proposes that its incarnation is lost, and
+the tasks go back to step 3.
+
 ## Design decisions
+
+Raft and storage:
 
 | Decision | Rejected alternative | Why |
 |---|---|---|
@@ -40,6 +66,19 @@ How the Raft layer works, why it is built this way, and what went wrong on the w
 | Reads go through the log | Leader leases or ReadIndex | Correct without any assumption about clocks. Slower, but nothing needs fast reads yet |
 | One flat `Message` struct | One Go type per RPC | Transport, traces and simulator handle one value type. The cost is that some fields are unused for some types, which `internal/raft/types.go` documents |
 
+Scheduler and workers:
+
+| Decision | Rejected alternative | Why |
+|---|---|---|
+| Commands are checked when they are applied | Trusting the leader's plan | Two nodes can believe that they lead, and an old leader's plan can commit after a newer one. The check at apply is the only place where all replicas see the same state |
+| Workers get complete assignment lists with a version | Start and stop messages | A lost or repeated "start" needs its own recovery. A complete list can be lost, repeated or reordered, and the newest one is always enough |
+| Heartbeats stay out of the log | Replicating every heartbeat | They would dominate the log with facts that are worthless a second later. Only "worker lost" matters, and that is a command. The cost is that a new leader must wait a full timeout before it can judge anyone |
+| A worker has an incarnation and registers only when it runs nothing | Task epochs only | Epochs keep old results out of the state, but the machine could still be running old tasks when new ones arrive. Now a registration proves that the machine is empty |
+| The worker's report says when resources are free | Freeing them when the stop is requested | A process that ignores SIGTERM keeps its memory for as long as it lives |
+| Tokens such as sessions and incarnations are log indexes | Random numbers, or counters kept by clients | They are unique without coordination and ordered in time, and a deposed leader cannot hand them out |
+| Agent and controller are synchronous, with thin concurrent shells | One concurrent implementation of each | The same argument as for `Replica`: the simulator runs the code that makes the decisions |
+| Tasks are killed when their agent restarts | Adopting running processes | A process that is not a child cannot be waited for in the usual way, so its exit code would be lost. Restarting is simpler, and tasks have to survive it anyway |
+
 ## Does the test harness work?
 
 A passing sweep means little unless the harness can fail. `make mutation` applies
@@ -47,6 +86,8 @@ each patch in `test/mutations` to a temporary copy, so the working tree is never
 broken, and requires at least one test to fail.
 
 Results with 3,000 seeds per mutation. The sweep stops after three failing seeds.
+
+Raft (`test/mutations/raft`):
 
 | Rule removed | Targeted test that fails | Simulator |
 |---|---|---|
@@ -60,18 +101,36 @@ Results with 3,000 seeds per mutation. The sweep stops after three failing seeds
 | 08 Truncate only at a conflict | `TestDelayedAppendDoesNotTruncate` and 1 more | Leader completeness, e.g. seed 22 |
 | 09 Check-quorum | `TestOneWayPartitionRecovers` and 1 more | Not found |
 
-The seeds are valid for the simulator at commit `16a6d18`. Rule 01 shows why targeted
-tests matter: Figure 8 needs such a specific sequence of crashes that random search
-found it once in 3,000 runs, which is more than CI runs per push.
+Scheduler and workers (`test/mutations/cluster`):
+
+| Rule removed | Targeted test that fails | Simulator |
+|---|---|---|
+| 01 Check capacity when a placement is applied | `TestPlaceChecksCapacityWhenApplied` and 1 more | Overcommit in the state, e.g. seed 90 |
+| 02 Match a report's epoch | `TestStaleReportsAreIgnored` and 1 more | Result does not match the process, e.g. seed 1 |
+| 03 Deduplicate requests | `TestSessionsApplyOnce` and 1 more | One submission, two jobs, e.g. seed 1 |
+| 04 Refuse overtaken requests | `TestSessionsApplyOnce` | One submission, two jobs, e.g. seed 191 |
+| 05 Place only on live incarnations | `TestPlaceIgnoresPlacedTasksAndGoneWorkers` | Task on a lost worker, e.g. seed 50 |
+| 06 Hold resources until the process has ended | `TestStopKeepsResourcesUntilExit` | Overcommit on the machine, e.g. seed 9 |
+| 07 Ignore older versions | `TestIgnoresOldVersions` | An epoch is started twice, e.g. seed 12 |
+| 08 Register only while nothing runs | `TestFencedAgentStopsEverythingBeforeRegistering` | Overcommit on the machine, e.g. seed 15 |
+| 09 Remember exits until they are recorded | `TestRunsAndReports` and 2 more | An epoch is started twice, e.g. seed 1 |
+| 10 Give up on silent workers | `TestDeclaresSilentWorkerLost` and 2 more | Tasks never run, e.g. seed 3 |
 
 
-Rules 07 and 09 are caught by targeted tests only. For the commit bound, the
+The seeds are valid for the simulator at commit `e18953a`. Raft rule 01 shows why
+targeted tests matter: Figure 8 needs such a specific sequence of crashes that random
+search found it once in 3,000 runs, which is more than CI runs per push.
+
+Raft rules 07 and 09 are caught by targeted tests only. For the commit bound, the
 backtracking hint usually lands exactly at the point of divergence, so a stale
 suffix is cut off before it could be committed. For check-quorum, the damage is
 lost availability during a fault, and the simulator demands progress only after
 faults stop.
 
-On the unmodified code, 10,000 seeds pass. They included 60,854 elected leaders,
+Scheduler rule 10 was at first caught only by a targeted test, because every simulated
+worker came back sooner or later. Now one machine may stay dead for good.
+
+On the unmodified code, 10,000 seeds of each workload pass. The Raft workload included 60,854 elected leaders,
 149,633 crashes (114,982 in the middle of I/O and 791 during recovery), 131,628
 partitions (65,680 of them one-way) and 425,572 committed entries.
 
@@ -79,9 +138,9 @@ partitions (65,680 of them one-way) and 425,572 committed entries.
 
 The simulator has found no bug in the Raft core so far. That could mean that the
 core is right or that the harness is weak, which is why the mutation results above
-matter. These are the problems that did occur. All were in the tests, and the
-first one is the most instructive. The seeds belong to simulator versions from
-before its first commit, so they do not reproduce today.
+matter. These are the problems that did occur. Most were in the tests, and the first
+one is the most instructive. The first three belong to simulator versions from before
+its first commit, so their seeds do not reproduce today.
 
 ### The Figure 8 test passed with the commit rule removed
 
@@ -123,17 +182,43 @@ before its first commit, so they do not reproduce today.
   also led to a new check: an operation that was reported as having no effect must
   never have been applied.
 
+### A restarted worker could refuse to start
+
+- **Seed:** none; a test failed now and then once the tests ran in parallel.
+- **Symptom:** `executor: ... is in use by another worker`, although the earlier
+  executor had released its lock.
+- **Cause:** a `flock` belongs to the open file, which a forked child shares until it
+  executes its program. If a task is being started at the moment when the agent dies
+  or closes the lock, the lock outlives it for an instant.
+- **Fix:** `acquire` in `internal/executor/executor.go` retries for half a second.
+
+### The simulator forbade something harmless
+
+- **Seed:** 1766 of the cluster workload, at commit `e18953a`.
+- **Symptom:** `2.0 runs as epoch 1 on w3 and as epoch 2 on w1, both in good standing`.
+- **Cause:** w3 had already been declared lost. It then heard from a node that lagged
+  behind and started the task that this node still listed. The check looked only at the
+  standing of the worker with the older process, not of the one starting a new one.
+- **Fix:** the check now looks at both. The behaviour itself is safe: w3 is fenced as
+  soon as it hears from an up-to-date node, and nothing it reports is accepted.
+- **Lesson:** a lost worker may not only keep running stale tasks but also start them.
+  The design must not assume otherwise, and it does not.
+
 ## Known limits
 
 - The log is kept in memory in full and the file grows forever. Snapshots are
   planned for milestone 3.
 - Cluster membership is fixed.
-- A client that gets no answer cannot retry safely, because commands are not
-  deduplicated.
+- A partitioned worker keeps running its tasks, so a task can run twice at the same
+  time. Only the newer run is accepted. Tasks with outside effects must tolerate this.
+- A task that is always overtaken by smaller ones can wait forever; there are no
+  priorities and no reservations.
+- The control plane trusts workers. A worker that reports wrong results is believed.
+- Without cgroups, a task that moves a child into a new session can leave it behind.
 - If the last frame of the write-ahead log was durable and is damaged later, it
   looks like a torn write and is dropped.
 - A node trusts its peers. Connections have no authentication or encryption.
-- The simulator does not cover the `Node` event loop, gRPC, or real file systems.
-  Those have ordinary tests under the race detector, in particular
-  `TestClusterSurvivesLeaderLoss` in `internal/server/server_test.go`.
+- The simulator does not cover the `Node` event loop, gRPC, real file systems, or real
+  processes. Those have ordinary tests under the race detector, in particular
+  `internal/server/server_test.go`, which runs whole clusters in one process.
 - Random testing finds bugs but does not prove their absence.

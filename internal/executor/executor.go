@@ -39,7 +39,9 @@ const (
 
 	// leftoverTimeout bounds the wait for killed leftovers to disappear.
 	leftoverTimeout = 10 * time.Second
-	pollInterval    = 2 * time.Millisecond
+	// lockTimeout bounds the wait for the lock of an earlier worker.
+	lockTimeout  = 500 * time.Millisecond
+	pollInterval = 2 * time.Millisecond
 )
 
 // Config configures an Executor.
@@ -79,7 +81,7 @@ func New(cfg Config) (*Executor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("executor: %w", err)
 	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := acquire(lock); err != nil {
 		return nil, errors.Join(fmt.Errorf("executor: %s is in use by another worker: %w", dir, err), lock.Close())
 	}
 	e := &Executor{
@@ -94,6 +96,20 @@ func New(cfg Config) (*Executor, error) {
 		return nil, errors.Join(err, lock.Close())
 	}
 	return e, nil
+}
+
+// acquire locks a file. A lock can outlive its owner for a moment: a child that was
+// just forked shares it until it executes its program. Such a lock must not keep a
+// restarted worker from starting.
+func acquire(f *os.File) error {
+	deadline := time.Now().Add(lockTimeout)
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(pollInterval)
+	}
 }
 
 // Close releases the directory. Nothing may be running any more.
