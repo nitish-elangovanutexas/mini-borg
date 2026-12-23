@@ -80,6 +80,7 @@ Scheduler and workers:
 | Tokens such as sessions and incarnations are log indexes | Random numbers, or counters kept by clients | They are unique without coordination and ordered in time, and a deposed leader cannot hand them out |
 | Agent and controller are synchronous, with thin concurrent shells | One concurrent implementation of each | The same argument as for `Replica`: the simulator runs the code that makes the decisions |
 | Tasks are killed when their agent restarts | Adopting running processes | A process that is not a child cannot be waited for in the usual way, so its exit code would be lost. Restarting is simpler, and tasks have to survive it anyway |
+| A worker without a delegated cgroup refuses to start | Falling back to no limits with a warning | The scheduler counts on the limits. One task without them can take memory that was promised to others, and nobody reads warnings |
 
 ## Does the test harness work?
 
@@ -118,6 +119,15 @@ Scheduler and workers (`test/mutations/cluster`):
 | 09 Remember exits until they are recorded | `TestRunsAndReports` and 2 more | An epoch is started twice, e.g. seed 1 |
 | 10 Give up on silent workers | `TestDeclaresSilentWorkerLost` and 2 more | Tasks never run, e.g. seed 3 |
 
+
+Limits (`test/mutations/executor`, run against real processes, without the simulator):
+
+| Rule removed | Test that fails |
+|---|---|
+| 01 Limit CPU time | `TestCPULimit` |
+| 02 Limit memory | `TestMemoryLimit` |
+| 03 End the whole task when memory runs out | `TestMemoryLimit` |
+| 04 Kill the cgroup of a crashed worker | `TestLeftoverCgroupIsDestroyed` |
 
 The seeds are valid for the simulator at commit `e18953a`. Raft rule 01 shows why
 targeted tests matter: Figure 8 needs such a specific sequence of crashes that random
@@ -216,7 +226,10 @@ its first commit, so their seeds do not reproduce today.
 - A task that is always overtaken by smaller ones can wait forever; there are no
   priorities and no reservations.
 - The control plane trusts workers. A worker that reports wrong results is believed.
-- Without cgroups, a task that moves a child into a new session can leave it behind.
+- With `-isolation none`, limits are not enforced, and a task that moves a child into a
+  new session can leave it behind.
+- Only CPU time and memory are limited. A task can still fill the disk, create
+  processes without end, or read the files of other tasks.
 - If the last frame of the write-ahead log was durable and is damaged later, it
   looks like a torn write and is dropped.
 - A node trusts its peers. Connections have no authentication or encryption.

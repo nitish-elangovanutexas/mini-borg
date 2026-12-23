@@ -3,7 +3,8 @@
 # it is applied to a temporary copy of the tree, and at least one test must then
 # fail. The working tree is never modified.
 #
-# The directory of a patch names the simulator workload that should notice it.
+# The directory of a patch names the simulator workload that should notice it. Those
+# in "executor" concern real processes, which the simulator does not have.
 # Several patches run at once, each on its share of the processors.
 #
 # Usage: scripts/mutation-test.sh [max seeds per mutation] [patch...]
@@ -26,11 +27,24 @@ check() {
   name=$load/$(basename "$patch" .patch)
   tree=$work/$name
   mkdir -p "$tree"
-  cp -r go.mod go.sum internal proto "$tree/"
+  cp -r go.mod go.sum internal proto scripts "$tree/"
   echo "== $name: $(head -1 "$patch")"
   if ! patch -s -d "$tree" -p1 <"$patch"; then
     echo "   the patch no longer applies"
     return 1
+  fi
+
+  if [[ $load == executor ]]; then
+    if (cd "$tree" && MINI_BORG_CGROUP_TESTS=1 go test -exec "$PWD/scripts/with-cgroup.sh" ./internal/executor >targeted.log 2>&1); then
+      echo "   SURVIVED: no test noticed"
+      return 1
+    fi
+    if ! grep -q '^--- FAIL' "$tree/targeted.log"; then
+      echo "   the tests did not run"
+      return 1
+    fi
+    echo "   targeted tests: FAIL in $(grep -oE '^--- FAIL: \w+' "$tree/targeted.log" | cut -d' ' -f3 | paste -sd' ')"
+    return 0
   fi
 
   # The sweep stops by itself after a few failing seeds.

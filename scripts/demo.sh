@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs a local cluster, then kills a worker and the leading control plane node
-# with SIGKILL. The jobs must survive both.
+# with SIGKILL. The jobs must survive both. If the system allows it, tasks run in
+# cgroups, and one that uses too much memory is killed.
 #
 # Usage: scripts/demo.sh [3|5]      (BASE_PORT=7100 by default)
 set -euo pipefail
@@ -14,6 +15,18 @@ fi
 base_port=${BASE_PORT:-7100}
 dir=.demo
 declare -A pids
+
+if scripts/with-cgroup.sh true 2>/dev/null; then
+  isolation=cgroup
+  worker=(scripts/with-cgroup.sh bin/mbworker)
+else
+  isolation=none
+  worker=(bin/mbworker -isolation none)
+fi
+if [[ -n ${REQUIRE_CGROUPS:-} && $isolation == none ]]; then
+  echo "cgroups cannot be used here" >&2
+  exit 1
+fi
 
 peers=
 for ((id = 1; id <= nodes; id++)); do
@@ -30,7 +43,7 @@ start_node() {
   pids[node$1]=$!
 }
 start_worker() {
-  bin/mbworker -name "$1" -peers "$peers" -dir "$dir/$1" -cpu 2 -memory 1GiB >>"$dir/$1.log" 2>&1 &
+  "${worker[@]}" -name "$1" -peers "$peers" -dir "$dir/$1" -cpu 2 -memory 1GiB >>"$dir/$1.log" 2>&1 &
   pids[$1]=$!
 }
 crash() {
@@ -88,6 +101,15 @@ wait_for "the short job is done" has_state "$short" succeeded
 mb list
 cat "$dir"/worker-*/tasks/"$short".0.1/stdout
 
+if [[ $isolation == cgroup ]]; then
+  step "Submitting a job that uses 200 MB of memory with a limit of 32 MiB"
+  greedy=$(mb submit -name greedy -memory 32MiB sh -c 'head -c 200M /dev/zero | tail')
+  wait_for "the greedy job was killed" has_state "$greedy" failed
+  mb inspect "$greedy"
+  mb inspect "$greedy" | grep -q 'out of memory'
+  runs "$service" '[a-z-]+' 3
+fi
+
 step "Killing worker-a with SIGKILL"
 crash worker-a
 wait_for "its task runs elsewhere" runs "$service" 'worker-[bc]' 3
@@ -96,7 +118,7 @@ mb inspect "$service"
 step "worker-a returns; it first kills the task that it left behind"
 start_worker worker-a
 wait_for "worker-a is back" workers_alive 3
-grep 'killed processes' "$dir/worker-a.log"
+grep 'killing processes' "$dir/worker-a.log"
 
 leader=$(raft leader)
 step "Killing leader $leader with SIGKILL"

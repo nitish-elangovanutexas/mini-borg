@@ -2,13 +2,17 @@
 
 // Package executor runs tasks as Linux processes. It implements agent.Runtime.
 //
-// Every task runs in its own process group, so that stopping it also reaches the
-// children it started. An execution is reported as ended only when the whole
-// group is gone, because until then its resources are in use.
+// Every task runs in its own process group, so that a request to stop also reaches
+// the children it started, and in its own cgroup, which limits its CPU and memory and
+// which no process can leave. An execution is reported as ended only when all its
+// processes are gone, because until then its resources are in use.
 //
-// All processes carry the executor's directory in their environment. After a
-// crash of the agent, the next executor on the same directory finds the survivors
-// by that mark and kills them before anything new starts.
+// Without cgroups nothing is limited, and the process group has to tell which
+// processes belong to a task. One that moved to another group is then missed.
+//
+// After a crash of the agent, the next executor on the same directory kills the
+// survivors before anything new starts. It finds them by the recorded path of their
+// cgroup, and by a mark in their environment.
 package executor
 
 import (
@@ -49,15 +53,19 @@ type Config struct {
 	// Dir holds the output of tasks. It must not be shared by two executors.
 	Dir   string
 	Grace time.Duration // default DefaultGrace
+	// Cgroup is the cgroup below which tasks get theirs; see OwnCgroup. If it is
+	// empty, CPU and memory limits are not enforced.
+	Cgroup string
 }
 
 // Executor runs processes. Start and Stop may be called from one goroutine while
 // another receives from Ended.
 type Executor struct {
-	dir   string
-	grace time.Duration
-	lock  *os.File
-	ended chan agent.Ended
+	dir     string
+	grace   time.Duration
+	cgroups string // the parent of all tasks' cgroups, or empty
+	lock    *os.File
+	ended   chan agent.Ended
 
 	mu    sync.Mutex
 	procs map[agent.Key]*process
@@ -92,7 +100,7 @@ func New(cfg Config) (*Executor, error) {
 	if e.grace == 0 {
 		e.grace = DefaultGrace
 	}
-	if err := e.killLeftovers(); err != nil {
+	if err := errors.Join(e.setUpCgroups(cfg.Cgroup), e.killLeftovers()); err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
 	return e, nil
@@ -113,7 +121,13 @@ func acquire(f *os.File) error {
 }
 
 // Close releases the directory. Nothing may be running any more.
-func (e *Executor) Close() error { return e.lock.Close() }
+func (e *Executor) Close() error {
+	var err error
+	if e.cgroups != "" {
+		err = cgroup(e.cgroups).destroy(leftoverTimeout)
+	}
+	return errors.Join(err, e.lock.Close())
+}
 
 // Ended delivers the end of every execution exactly once.
 func (e *Executor) Ended() <-chan agent.Ended { return e.ended }
@@ -154,12 +168,19 @@ func (e *Executor) Stop(k agent.Key) {
 
 // run executes a task to its end.
 func (e *Executor) run(k agent.Key, spec cluster.JobSpec, stop <-chan struct{}) cluster.Exit {
-	cmd, err := e.start(k, spec)
+	group, err := e.newGroup(k, spec.Resources)
 	if err != nil {
 		return cluster.Exit{Code: -1, Reason: "cannot start: " + err.Error()}
 	}
+	cmd, err := e.start(k, spec, group)
+	if err != nil {
+		if group != "" {
+			err = errors.Join(err, group.destroy(leftoverTimeout))
+		}
+		return cluster.Exit{Code: -1, Reason: "cannot start: " + err.Error()}
+	}
 	slog.Info("task started", "task", k.Task, "epoch", k.Epoch, "pid", cmd.Process.Pid)
-	group := cmd.Process.Pid
+	pid := cmd.Process.Pid
 
 	// Wait without reaping. While the leader is a zombie its process group ID
 	// cannot be reused, so signals to the group cannot hit a stranger.
@@ -167,7 +188,7 @@ func (e *Executor) run(k agent.Key, spec cluster.JobSpec, stop <-chan struct{}) 
 	go func() {
 		defer close(exited)
 		for {
-			err := unix.Waitid(unix.P_PID, group, nil, unix.WEXITED|unix.WNOWAIT, nil)
+			err := unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil)
 			if !errors.Is(err, unix.EINTR) {
 				return
 			}
@@ -178,7 +199,7 @@ func (e *Executor) run(k agent.Key, spec cluster.JobSpec, stop <-chan struct{}) 
 	case <-exited:
 	case <-stop:
 		stopped = true
-		_ = unix.Kill(-group, unix.SIGTERM)
+		_ = unix.Kill(-pid, unix.SIGTERM)
 		select {
 		case <-exited:
 		case <-time.After(e.grace):
@@ -186,20 +207,41 @@ func (e *Executor) run(k agent.Key, spec cluster.JobSpec, stop <-chan struct{}) 
 	}
 	// Children that outlived the task's first process, or everything after the
 	// grace period.
-	for unix.Kill(-group, unix.SIGKILL) == nil && othersInGroup(group) {
-		time.Sleep(pollInterval)
+	outOfMemory := false
+	if group == "" {
+		for unix.Kill(-pid, unix.SIGKILL) == nil && othersInGroup(pid) {
+			time.Sleep(pollInterval)
+		}
+	} else {
+		outOfMemory = group.ranOutOfMemory()
+		for err := group.destroy(leftoverTimeout); err != nil; err = group.destroy(leftoverTimeout) {
+			// The resources are still in use, so the end must not be reported.
+			slog.Error("task cannot be killed", "task", k.Task, "epoch", k.Epoch, "err", err)
+			time.Sleep(time.Second)
+		}
 	}
 	<-exited
 	_ = cmd.Wait() // reaps; the state says more than the error
 
 	exit := describe(cmd.ProcessState)
+	if outOfMemory && exit.Code == -1 {
+		exit.Reason = "out of memory: used more than " + cluster.FormatMemory(spec.Resources.MemoryBytes)
+	}
 	if stopped && exit.Reason == "" {
 		exit.Reason = "stopped"
 	}
 	return exit
 }
 
-func (e *Executor) start(k agent.Key, spec cluster.JobSpec) (*exec.Cmd, error) {
+// newGroup creates the cgroup of an execution. It is empty if they are not in use.
+func (e *Executor) newGroup(k agent.Key, limit cluster.Resources) (cgroup, error) {
+	if e.cgroups == "" {
+		return "", nil
+	}
+	return newCgroup(filepath.Join(e.cgroups, filepath.Base(e.TaskDir(k))), limit)
+}
+
+func (e *Executor) start(k agent.Key, spec cluster.JobSpec, group cgroup) (*exec.Cmd, error) {
 	dir := e.TaskDir(k)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -220,6 +262,16 @@ func (e *Executor) start(k agent.Key, spec cluster.JobSpec) (*exec.Cmd, error) {
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.Env = append(os.Environ(), e.mark(), fmt.Sprintf("%s=%v.%d", taskVariable, k.Task, k.Epoch))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if group != "" {
+		// The process is created inside the group. Moving it there later would leave
+		// a moment in which it is not limited and could start children outside.
+		d, err := os.Open(string(group))
+		if err != nil {
+			return nil, err
+		}
+		defer d.Close()
+		cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, int(d.Fd())
+	}
 	return cmd, cmd.Start()
 }
 
@@ -291,7 +343,7 @@ func (e *Executor) killLeftovers() error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("executor: processes %v of an earlier worker cannot be killed", found)
 		}
-		slog.Info("killed processes of an earlier worker", "pids", found)
+		slog.Info("killing processes of an earlier worker", "pids", found)
 		time.Sleep(pollInterval)
 	}
 }
