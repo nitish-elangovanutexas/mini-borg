@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/nitish-elangovanutexas/mini-borg/internal/raft"
 )
@@ -300,6 +301,8 @@ func TestAssignmentsChanged(t *testing.T) {
 		{"placement elsewhere", func() { f.apply(place(TaskID{id, 1}, "b", b)) }, false},
 		{"stop", func() { f.stop(id) }, true},
 		{"exit", func() { f.apply(exited("a", a, task, 1, 0)) }, true},
+		{"renewal", func() { f.apply(Command{Renew: []Renewal{{"a", a, 5}}}) }, true},
+		{"old renewal", func() { f.apply(Command{Renew: []Renewal{{"a", a, 4}}}) }, false},
 		{"nothing", func() { f.apply(Command{}) }, false},
 		{"loss", func() { f.apply(Command{Lost: &Lost{"a", a}}) }, true},
 		{"registration", func() { f.worker("a", 1000) }, true},
@@ -324,6 +327,14 @@ func TestRestoredStateContinuesAlike(t *testing.T) {
 	f.apply(place(TaskID{id, 2}, "b", b))
 	f.apply(exited("a", a, TaskID{id, 0}, 1, 0))
 	f.stop(f.submit(spec("other", 1, 1)))
+	c := f.must(Command{Register: &Registration{Worker: "c", Capacity: Resources{1000, 1000}, Watchdog: true}})
+	gone, held := TaskID{f.submit(mortal(1)), 0}, TaskID{f.submit(mortal(1)), 0}
+	f.apply(place(gone, "c", c))
+	f.apply(Command{Renew: []Renewal{{"c", c, 5}}})
+	f.apply(Command{Lost: &Lost{"c", c}})
+	c = f.must(Command{Register: &Registration{Worker: "c", Capacity: Resources{1000, 1000}, Watchdog: true}})
+	f.apply(place(held, "c", c))
+	f.apply(Command{Renew: []Renewal{{"c", c, 9}}})
 	f.apply(Command{Lost: &Lost{"b", b}})
 
 	restored := &fixture{t: t, m: NewMachine(), i: f.i}
@@ -339,6 +350,9 @@ func TestRestoredStateContinuesAlike(t *testing.T) {
 		exited("a", a, TaskID{id, 1}, 1, 1),
 		{Session: session, Seq: 2, Stop: id},
 		{Register: &Registration{Worker: "a", Capacity: Resources{1, 1}}},
+		{Renew: []Renewal{{"c", c, 8}}}, // older than what the snapshot contains
+		{Dead: []Execution{{gone, 1}}},
+		place(gone, "c", c),
 	} {
 		if x, y := f.apply(c), restored.apply(c); x != y {
 			t.Errorf("step %d: results %+v and %+v", step, x, y)
@@ -363,5 +377,113 @@ func TestEncodeIsDeterministic(t *testing.T) {
 	}
 	if !bytes.Equal(build(), build()) {
 		t.Error("two equal states have different encodings")
+	}
+}
+
+// mortal is a job whose tasks die when their worker is cut off.
+func mortal(replicas int) JobSpec {
+	s := spec("mortal", 100, replicas)
+	s.DisconnectTimeout = time.Second
+	return s
+}
+
+func (f *fixture) watchdogWorker(name string, previous uint64) uint64 {
+	f.t.Helper()
+	return f.must(Command{Register: &Registration{Worker: name, Capacity: Resources{1000, 1000}, Watchdog: true, Previous: previous}})
+}
+
+// The old process may be alive for as long as nobody says that it is dead.
+func TestMortalTaskIsNotReplacedBeforeItIsDead(t *testing.T) {
+	f := newFixture(t)
+	a, b := f.watchdogWorker("a", 0), f.watchdogWorker("b", 0)
+	job := f.submit(mortal(2))
+	id, stopped := TaskID{job, 0}, TaskID{f.submit(mortal(1)), 0}
+	f.apply(place(id, "a", a))
+	f.apply(place(stopped, "a", a))
+	f.apply(Command{Lost: &Lost{"a", a}})
+	f.requireState(id, Unreachable, 1)
+	f.apply(place(id, "b", b))
+	f.apply(exited("a", a, id, 1, 0)) // too late, like for any lost worker
+	f.requireState(id, Unreachable, 1)
+	f.stop(stopped.Job) // it is not stopped as long as it may run
+	f.requireState(stopped, Unreachable, 1)
+
+	f.apply(Command{Dead: []Execution{{id, 2}, {TaskID{job, 1}, 0}, {TaskID{99, 0}, 1}}}) // about something else
+	f.requireState(id, Unreachable, 1)
+	f.apply(Command{Dead: []Execution{{id, 1}, {stopped, 1}}})
+	f.requireState(id, Pending, 1)
+	f.requireState(stopped, Stopped, 1)
+	f.apply(place(id, "b", b))
+	f.requireState(id, Assigned, 2)
+	f.apply(Command{Dead: []Execution{{id, 1}}}) // repeated by another leader
+	f.requireState(id, Assigned, 2)
+	if got := f.task(id); got.Lost != 1 || got.Failures != 0 {
+		t.Errorf("task = %+v, want it lost once", got)
+	}
+}
+
+// Only the agent that ran a task can prove that it is gone. The name of the worker
+// proves nothing, because another machine may have taken it.
+func TestRegistrationProvesDeathOnlyOfItsPreviousIncarnation(t *testing.T) {
+	f := newFixture(t)
+	a := f.watchdogWorker("a", 0)
+	id := TaskID{f.submit(mortal(1)), 0}
+	f.apply(place(id, "a", a))
+	f.watchdogWorker("a", 0) // replaces the incarnation that is alive
+	f.requireState(id, Unreachable, 1)
+	f.watchdogWorker("b", a)
+	f.requireState(id, Unreachable, 1)
+	f.watchdogWorker("a", a)
+	f.requireState(id, Pending, 1)
+}
+
+func TestLeaseIsRenewedOnlyForValidIncarnations(t *testing.T) {
+	f := newFixture(t)
+	a := f.watchdogWorker("a", 0)
+	renewed := func() time.Duration { return f.m.state.workers["a"].Renewed }
+	f.apply(Command{Renew: []Renewal{{"a", a, 7}, {"nobody", 1, 1}}})
+	f.apply(Command{Renew: []Renewal{{"a", a, 6}, {"a", a + 1, 9}}})
+	if renewed() != 7 {
+		t.Errorf("renewed = %d, want 7", renewed())
+	}
+	f.apply(Command{Lost: &Lost{"a", a}})
+	f.apply(Command{Renew: []Renewal{{"a", a, 8}}})
+	if renewed() != 7 {
+		t.Errorf("the lease of a lost worker was renewed to %d", renewed())
+	}
+}
+
+// The task did nothing wrong, so this must not use up its retries.
+func TestDisconnectedExitIsNotAFailure(t *testing.T) {
+	f := newFixture(t)
+	a := f.watchdogWorker("a", 0)
+	id := TaskID{f.submit(mortal(1)), 0}
+	f.apply(place(id, "a", a))
+	f.apply(Command{Report: &WorkerReport{Worker: "a", Incarnation: a, Tasks: []TaskReport{{id, 1, &Exit{Code: -1, Disconnected: true}}}}})
+	f.requireState(id, Pending, 1)
+	if got := f.task(id); got.Lost != 1 || got.Failures != 0 {
+		t.Errorf("task = %+v, want it lost once", got)
+	}
+}
+
+func TestMortalTasksNeedAWatchdog(t *testing.T) {
+	f := newFixture(t)
+	w := f.worker("plain", 1000)
+	id := TaskID{f.submit(mortal(1)), 0}
+	f.apply(place(id, "plain", w))
+	f.requireState(id, Pending, 0)
+}
+
+func TestDisconnectTimeoutLimits(t *testing.T) {
+	for d, ok := range map[time.Duration]bool{0: true, -1: false, 1: false, time.Second: true, 24 * time.Hour: true, 25 * time.Hour: false} {
+		s := mortal(1)
+		s.DisconnectTimeout = d
+		if err := s.Validate(); (err == nil) != ok {
+			t.Errorf("timeout %v: %v", d, err)
+		}
+	}
+	s := mortal(1)
+	if s.DisconnectTimeout = 100 * time.Second; s.DeadAfter() != 101*time.Second+KillMargin {
+		t.Errorf("DeadAfter = %v", s.DeadAfter())
 	}
 }

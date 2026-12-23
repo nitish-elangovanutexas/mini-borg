@@ -1,0 +1,13 @@
+Let tasks go on after their deadline.
+
+--- a/internal/executor/watchdog.go
++++ b/internal/executor/watchdog.go
+@@ -146,7 +146,7 @@
+ 	}
+ 	buf := make([]byte, 8*64)
+ 	for {
+-		at := unix.ItimerSpec{Value: unix.NsecToTimespec(int64(max(deadline, 1)))}
++		at := unix.ItimerSpec{}
+ 		if err := unix.TimerfdSettime(timer, unix.TFD_TIMER_ABSTIME, &at, nil); err != nil {
+ 			return 0, err
+ 		}

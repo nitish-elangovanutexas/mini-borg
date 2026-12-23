@@ -1,0 +1,12 @@
+Let a task inherit the pipe by which its watchdog notices the end of the worker.
+
+--- a/internal/executor/watchdog.go
++++ b/internal/executor/watchdog.go
+@@ -62,6 +62,7 @@
+ 	if err := d.cmd.Start(); err != nil {
+ 		return nil, errors.Join(err, w.Close())
+ 	}
++	_, _ = unix.FcntlInt(w.Fd(), unix.F_SETFD, 0)
+ 	go func() {
+ 		defer close(d.done)
+ 		_ = d.cmd.Wait() // however it ended, it protects nobody any more

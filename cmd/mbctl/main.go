@@ -102,12 +102,18 @@ func parseSpec(args []string) (cluster.JobSpec, error) {
 	memory := f.String("memory", "64MiB", "memory per task")
 	strategy := f.String("strategy", string(cluster.BestFit), "placement: best-fit or spread")
 	retries := f.Int("retries", 0, "how often to run a task again after it failed")
+	disconnect := f.Duration("kill-when-disconnected", 0, `if not 0, a worker that has had no contact with the control plane for this
+long kills the task, and a replacement starts only when the old process must be
+gone. The task then never runs twice at the same time, but it dies in outages of
+the control plane too, and recovery takes longer. Below 5s, a slow leader change
+can be enough to kill it (minimum 1s)`)
 	if err := f.Parse(args); err != nil {
 		return cluster.JobSpec{}, err
 	}
 	spec := cluster.JobSpec{
 		Name: *name, Command: f.Args(), Replicas: *replicas,
 		Strategy: cluster.Strategy(*strategy), MaxRetries: *retries,
+		DisconnectTimeout: disconnect.Truncate(time.Millisecond),
 	}
 	if spec.Name == "" && f.NArg() > 0 {
 		spec.Name = filepath.Base(f.Arg(0))
@@ -162,7 +168,7 @@ func list(ctx context.Context, c *client.Client) error {
 				return sum
 			}
 			fmt.Fprintf(w, "%d\t%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\n", j.Id, j.Spec.Name, j.Summary,
-				count(cluster.Running, cluster.Assigned), count(cluster.Pending),
+				count(cluster.Running, cluster.Assigned), count(cluster.Pending, cluster.Unreachable),
 				count(cluster.Succeeded, cluster.Stopped), count(cluster.Failed),
 				cluster.FormatCPU(j.Spec.Resources.CpuMilli), cluster.FormatMemory(j.Spec.Resources.MemoryBytes))
 		}
@@ -174,10 +180,14 @@ func inspect(ctx context.Context, c *client.Client, id cluster.JobID) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("job       %d\nname      %s\nstate     %s\ncommand   %s\nper task  %s cpu, %s memory\nplacement %s, up to %d retries\n\n",
+	fmt.Printf("job       %d\nname      %s\nstate     %s\ncommand   %s\nper task  %s cpu, %s memory\nplacement %s, up to %d retries\n",
 		j.Id, j.Spec.Name, j.Summary, strings.Join(j.Spec.Command, " "),
 		cluster.FormatCPU(j.Spec.Resources.CpuMilli), cluster.FormatMemory(j.Spec.Resources.MemoryBytes),
 		j.Spec.Strategy, j.Spec.MaxRetries)
+	if ms := j.Spec.DisconnectTimeoutMs; ms != 0 {
+		fmt.Printf("killed    after %v without contact to the control plane\n", time.Duration(ms)*time.Millisecond)
+	}
+	fmt.Println()
 	return table(func(w io.Writer) {
 		fmt.Fprintln(w, "TASK\tSTATE\tWORKER\tEPOCH\tFAILURES\tLOST\tLAST EXIT")
 		for i, t := range j.Tasks {

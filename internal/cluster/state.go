@@ -25,7 +25,9 @@ type State struct {
 	sessions map[uint64]*Session
 	finished []JobID // in the order in which they finished
 
-	pending []TaskID // derived from jobs; sorted, so the oldest job goes first
+	// Both are derived from jobs and sorted, so the oldest job goes first.
+	pending     []TaskID
+	unreachable []TaskID
 }
 
 func newState() *State {
@@ -55,6 +57,25 @@ func (s *State) Workers() []*Worker {
 // must not modify the slice.
 func (s *State) Pending() []TaskID { return s.pending }
 
+// Unreachable returns the tasks that may still run on a lost worker and wait for a
+// Dead command. The caller must not modify the slice.
+func (s *State) Unreachable() []TaskID { return s.unreachable }
+
+// NeedsRenewal reports whether a worker incarnation holds tasks that it will kill
+// unless it hears that its reports arrive.
+func (s *State) NeedsRenewal(worker string, incarnation uint64) bool {
+	w := s.current(worker, incarnation)
+	if w == nil {
+		return false
+	}
+	for id := range w.tasks {
+		if s.jobs[id.Job].Spec.KilledOnDisconnect() {
+			return true
+		}
+	}
+	return false
+}
+
 // Assignments returns what a worker incarnation should hold.
 func (s *State) Assignments(worker string, incarnation uint64) Assignments {
 	a := Assignments{Worker: worker, Incarnation: incarnation, Version: s.version}
@@ -63,6 +84,7 @@ func (s *State) Assignments(worker string, incarnation uint64) Assignments {
 		a.Fenced = true
 		return a
 	}
+	a.Renewed = w.Renewed
 	for _, id := range w.Tasks() {
 		job := s.jobs[id.Job]
 		a.Tasks = append(a.Tasks, Assignment{
@@ -137,6 +159,12 @@ func (s *State) apply(index uint64, c Command) Result {
 	case c.Report != nil:
 		s.report(*c.Report)
 	}
+	for _, r := range c.Renew {
+		s.renew(r)
+	}
+	for _, e := range c.Dead {
+		s.dead(e)
+	}
 	for _, p := range c.Place {
 		s.place(p)
 	}
@@ -186,14 +214,14 @@ func (s *State) submit(spec JobSpec) Result {
 	job := &Job{ID: s.lastJob, Spec: spec, Tasks: make([]Task, spec.Replicas)}
 	s.jobs[job.ID] = job
 	for i := range job.Tasks {
-		job.Tasks[i].State = Pending
-		s.addPending(TaskID{job.ID, i})
+		s.requeue(TaskID{job.ID, i})
 	}
 	return Result{ID: uint64(job.ID)}
 }
 
 // stop ends waiting tasks at once. Placed tasks keep their resources until the
-// worker reports that the process is gone or the worker itself is lost.
+// worker reports that the process is gone or the worker itself is lost. Unreachable
+// ones stay so until they are dead.
 func (s *State) stop(id JobID) Result {
 	job := s.jobs[id]
 	if job == nil {
@@ -219,15 +247,24 @@ func (s *State) register(r Registration) Result {
 	if old := s.workers[r.Worker]; old != nil && old.Alive {
 		s.lose(old)
 	}
+	if r.Previous != 0 {
+		for _, id := range slices.Clone(s.unreachable) {
+			if t := s.jobs[id.Job].Tasks[id.Index]; t.Worker == r.Worker && t.Incarnation == r.Previous {
+				s.dead(Execution{id, t.Epoch})
+			}
+		}
+	}
 	s.workers[r.Worker] = &Worker{
-		Name: r.Worker, Capacity: r.Capacity, Incarnation: s.version, Alive: true, tasks: map[TaskID]struct{}{}, changed: s.version,
+		Name: r.Worker, Capacity: r.Capacity, Incarnation: s.version, Alive: true, Watchdog: r.Watchdog,
+		tasks: map[TaskID]struct{}{}, changed: s.version,
 	}
 	return Result{ID: s.version}
 }
 
-// lose returns the tasks of a worker to the queue. The processes may still be
-// running if only the network failed. They are stale from now on, because the
-// next placement raises the epoch.
+// lose gives up the tasks of a worker. The processes may still be running if only
+// the network failed. Usually the tasks return to the queue at once: the old
+// processes are stale from then on, because the next placement raises the epoch.
+// Tasks with a DisconnectTimeout wait for their old process to die.
 func (s *State) lose(w *Worker) {
 	w.Alive = false
 	w.changed = s.version
@@ -236,13 +273,47 @@ func (s *State) lose(w *Worker) {
 		task := &job.Tasks[id.Index]
 		task.Lost++
 		s.unplace(w, id)
-		if job.StopRequested {
-			s.finish(id, Stopped)
+		if job.Spec.KilledOnDisconnect() {
+			task.State = Unreachable
+			s.unreachable = insert(s.unreachable, id)
 		} else {
-			task.State = Pending
-			s.addPending(id)
+			s.requeue(id)
 		}
 	}
+}
+
+// requeue lets a task without a process run again, unless its job was stopped.
+func (s *State) requeue(id TaskID) {
+	job := s.jobs[id.Job]
+	if job.StopRequested {
+		s.finish(id, Stopped)
+	} else {
+		job.Tasks[id.Index].State = Pending
+		s.pending = insert(s.pending, id)
+	}
+}
+
+// renew extends the lease of a worker, which is its permission to run tasks with a
+// DisconnectTimeout. Because the lease is renewed by a command, and only while the
+// incarnation is valid, every lease that a lost worker can have learned of began
+// before the loss was committed. An answer that a leader gives on its own would not
+// ensure that: it may have been deposed without knowing.
+func (s *State) renew(r Renewal) {
+	if w := s.current(r.Worker, r.Incarnation); w != nil && r.SentAt > w.Renewed {
+		w.Renewed = r.SentAt
+		w.changed = s.version
+	}
+}
+
+// dead records that an execution on a lost worker has ended. The proposer waited
+// for JobSpec.DeadAfter, and that stays true whoever leads by now.
+func (s *State) dead(e Execution) {
+	at, waiting := slices.BinarySearchFunc(s.unreachable, e.Task, TaskID.Compare)
+	if !waiting || s.jobs[e.Task.Job].Tasks[e.Task.Index].Epoch != e.Epoch {
+		return
+	}
+	s.unreachable = slices.Delete(s.unreachable, at, at+1)
+	s.requeue(e.Task)
 }
 
 // place assigns a task if it still waits and the worker still has room.
@@ -253,7 +324,7 @@ func (s *State) place(p Placement) {
 		return
 	}
 	job := s.jobs[p.Task.Job]
-	if !job.Spec.Resources.Fits(w.Free()) {
+	if !w.Accepts(job.Spec, w.Free()) {
 		return
 	}
 	s.pending = slices.Delete(s.pending, at, at+1)
@@ -284,6 +355,9 @@ func (s *State) report(r WorkerReport) {
 		switch {
 		case job.StopRequested:
 			s.finish(t.Task, Stopped)
+		case t.Exit.Disconnected:
+			task.Lost++
+			s.requeue(t.Task)
 		case t.Exit.OK():
 			s.finish(t.Task, Succeeded)
 		default:
@@ -291,8 +365,7 @@ func (s *State) report(r WorkerReport) {
 			if task.Failures > job.Spec.MaxRetries {
 				s.finish(t.Task, Failed)
 			} else {
-				task.State = Pending
-				s.addPending(t.Task)
+				s.requeue(t.Task)
 			}
 		}
 	}
@@ -316,9 +389,10 @@ func (s *State) finish(id TaskID, state TaskState) {
 	}
 }
 
-func (s *State) addPending(id TaskID) {
-	at, _ := slices.BinarySearchFunc(s.pending, id, TaskID.Compare)
-	s.pending = slices.Insert(s.pending, at, id)
+// insert adds a task to a sorted list.
+func insert(list []TaskID, id TaskID) []TaskID {
+	at, _ := slices.BinarySearchFunc(list, id, TaskID.Compare)
+	return slices.Insert(list, at, id)
 }
 
 func (s *State) occupy(w *Worker, id TaskID) {

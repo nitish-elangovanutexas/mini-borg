@@ -4,8 +4,11 @@
 //
 // Every task runs in its own process group, so that a request to stop also reaches
 // the children it started, and in its own cgroup, which limits its CPU and memory and
-// which no process can leave. An execution is reported as ended only when all its
+// which contains all descendants of its processes. An execution is reported as ended only when all its
 // processes are gone, because until then its resources are in use.
+//
+// This is protection against mistakes and not against malice: tasks run as the user of
+// the worker, who may also move processes between these cgroups.
 //
 // Without cgroups nothing is limited, and the process group has to tell which
 // processes belong to a task. One that moved to another group is then missed.
@@ -13,6 +16,9 @@
 // After a crash of the agent, the next executor on the same directory kills the
 // survivors before anything new starts. It finds them by the recorded path of their
 // cgroup, and by a mark in their environment.
+//
+// Tasks that must not outlive the contact to the control plane cannot depend on that.
+// Each of them has a watchdog; see watchdog.go.
 package executor
 
 import (
@@ -74,6 +80,7 @@ type Executor struct {
 type process struct {
 	stop     chan struct{} // closed to ask for the end
 	stopOnce sync.Once
+	extend   chan time.Duration // holds the latest deadline that was not passed on yet
 }
 
 // New locks the directory and kills processes left behind by an earlier executor.
@@ -139,13 +146,13 @@ func (e *Executor) TaskDir(k agent.Key) string {
 }
 
 // Start implements agent.Runtime.
-func (e *Executor) Start(k agent.Key, spec cluster.JobSpec) {
-	p := &process{stop: make(chan struct{})}
+func (e *Executor) Start(k agent.Key, spec cluster.JobSpec, deadline time.Duration) {
+	p := &process{stop: make(chan struct{}), extend: make(chan time.Duration, 1)}
 	e.mu.Lock()
 	e.procs[k] = p
 	e.mu.Unlock()
 	go func() {
-		exit := e.run(k, spec, p.stop)
+		exit := e.run(k, spec, deadline, p)
 		e.mu.Lock()
 		delete(e.procs, k)
 		e.mu.Unlock()
@@ -166,16 +173,42 @@ func (e *Executor) Stop(k agent.Key) {
 	}
 }
 
+// Extend implements agent.Runtime.
+func (e *Executor) Extend(k agent.Key, deadline time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p := e.procs[k]; p != nil {
+		select {
+		case <-p.extend:
+		default:
+		}
+		p.extend <- deadline // has room, since only the holder of mu fills it
+	}
+}
+
 // run executes a task to its end.
-func (e *Executor) run(k agent.Key, spec cluster.JobSpec, stop <-chan struct{}) cluster.Exit {
+func (e *Executor) run(k agent.Key, spec cluster.JobSpec, deadline time.Duration, p *process) cluster.Exit {
 	group, err := e.newGroup(k, spec.Resources)
 	if err != nil {
 		return cluster.Exit{Code: -1, Reason: "cannot start: " + err.Error()}
+	}
+	var dog *watchdog // nil if there is no deadline
+	if deadline != 0 {
+		// It has to watch before there is anything to kill.
+		if dog, err = startWatchdog(group, deadline); err != nil {
+			if group != "" {
+				err = errors.Join(err, group.destroy(leftoverTimeout))
+			}
+			return cluster.Exit{Code: -1, Reason: "cannot start: " + err.Error()}
+		}
 	}
 	cmd, err := e.start(k, spec, group)
 	if err != nil {
 		if group != "" {
 			err = errors.Join(err, group.destroy(leftoverTimeout))
+		}
+		if dog.close() {
+			return disconnected(spec) // before the task could start
 		}
 		return cluster.Exit{Code: -1, Reason: "cannot start: " + err.Error()}
 	}
@@ -195,14 +228,23 @@ func (e *Executor) run(k agent.Key, spec cluster.JobSpec, stop <-chan struct{}) 
 		}
 	}()
 	stopped := false
-	select {
-	case <-exited:
-	case <-stop:
-		stopped = true
-		_ = unix.Kill(-pid, unix.SIGTERM)
+	var stop <-chan struct{} = p.stop
+	var grace <-chan time.Time
+wait:
+	for {
 		select {
 		case <-exited:
-		case <-time.After(e.grace):
+			break wait
+		case <-dog.ended():
+			break wait // it killed the task, or it can no longer do so
+		case <-grace:
+			break wait
+		case deadline := <-p.extend:
+			dog.extend(deadline)
+		case <-stop:
+			stopped, stop = true, nil
+			_ = unix.Kill(-pid, unix.SIGTERM)
+			grace = time.After(e.grace)
 		}
 	}
 	// Children that outlived the task's first process, or everything after the
@@ -226,6 +268,9 @@ func (e *Executor) run(k agent.Key, spec cluster.JobSpec, stop <-chan struct{}) 
 	exit := describe(cmd.ProcessState)
 	if outOfMemory && exit.Code == -1 {
 		exit.Reason = "out of memory: used more than " + cluster.FormatMemory(spec.Resources.MemoryBytes)
+	}
+	if dog.close() && exit.Code == -1 {
+		exit = disconnected(spec)
 	}
 	if stopped && exit.Reason == "" {
 		exit.Reason = "stopped"
@@ -273,6 +318,10 @@ func (e *Executor) start(k agent.Key, spec cluster.JobSpec, group cgroup) (*exec
 		cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, int(d.Fd())
 	}
 	return cmd, cmd.Start()
+}
+
+func disconnected(spec cluster.JobSpec) cluster.Exit {
+	return cluster.Exit{Code: -1, Reason: "killed: no contact with the control plane for " + spec.DisconnectTimeout.String(), Disconnected: true}
 }
 
 func describe(st *os.ProcessState) cluster.Exit {

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs a local cluster, then kills a worker and the leading control plane node
 # with SIGKILL. The jobs must survive both. If the system allows it, tasks run in
-# cgroups, and one that uses too much memory is killed.
+# cgroups, one that uses too much memory is killed, and one that must never run twice
+# at the same time is moved away from a worker that hangs.
 #
 # Usage: scripts/demo.sh [3|5]      (BASE_PORT=7100 by default)
 set -euo pipefail
@@ -132,6 +133,28 @@ echo "the service was not disturbed"
 step "Restarting node $leader from its write-ahead log"
 start_node "$leader"
 raft converge
+
+if [[ $isolation == cgroup ]]; then
+  step "Submitting a job that must never run twice at the same time"
+  ticks=$PWD/$dir/ticks
+  single=$(mb submit -name single -kill-when-disconnected 2s \
+    sh -c 'while :; do echo "$MINI_BORG_TASK $(date +%s%3N)" >>"$0"; sleep 0.02; done' "$ticks")
+  wait_for "it runs" runs "$single" '[a-z-]+' 1
+  hung=$(mb inspect "$single" | awk -v t="$single.0" '$1 == t { print $3 }')
+  step "Suspending $hung, which runs it, so that it can neither report nor kill"
+  kill -STOP "${pids[$hung]}"
+  wait_for "the worker is lost" workers_alive 2
+  mb inspect "$single"
+  wait_for "it runs elsewhere" runs "$single" '[a-z-]+' 1
+  mb inspect "$single"
+  last=$(awk '/\.1 / { t = $2 } END { print t }' "$ticks")
+  first=$(awk '/\.2 / { print $2; exit }' "$ticks")
+  echo "the new process began $((first - last)) ms after the last sign of the old one"
+  ((first > last))
+  kill -CONT "${pids[$hung]}"
+  wait_for "$hung is back" workers_alive 3
+  mb stop "$single"
+fi
 
 step "Stopping the service"
 mb stop "$service"

@@ -1,0 +1,13 @@
+Begin the wait at a time that was read before the state.
+
+--- a/internal/controller/controller.go
++++ b/internal/controller/controller.go
+@@ -173,7 +173,7 @@
+ 		job := s.Job(id.Job)
+ 		e := cluster.Execution{Task: id, Epoch: job.Tasks[id.Index].Epoch}
+ 		since, seen := c.unreachable[e]
+-		if seen && since.IsZero() {
++		if (seen || true) && since.IsZero() {
+ 			since = now
+ 		}
+ 		waiting[e] = since

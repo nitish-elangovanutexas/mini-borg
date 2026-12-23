@@ -52,8 +52,9 @@ func run(args []string) error {
 		return withCluster(*nodes, func(c *testbed) error { return failover(c, *trials) })
 	case "recovery":
 		trials := f.Int("trials", 20, "number of times to kill a worker")
+		timeout := f.Duration("kill-when-disconnected", 0, "use jobs with this option of mbctl submit")
 		_ = f.Parse(args[1:])
-		return withCluster(*nodes, func(c *testbed) error { return recovery(c, *trials) })
+		return withCluster(*nodes, func(c *testbed) error { return recovery(c, *trials, *timeout) })
 	case "throughput":
 		var o throughputOptions
 		f.IntVar(&o.jobs, "jobs", 5000, "jobs to submit, with one task each")

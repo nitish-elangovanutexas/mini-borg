@@ -22,6 +22,7 @@ import (
 )
 
 func main() {
+	executor.WatchdogMain()
 	hostname, _ := os.Hostname()
 	name := flag.String("name", hostname, "unique name of this worker")
 	peers := flag.String("peers", "", "control plane nodes, as 1=host:port,2=host:port,...")
@@ -30,7 +31,7 @@ func main() {
 	memory := flag.String("memory", "", "memory to offer, for example 4GiB (default: all)")
 	heartbeat := flag.Duration("heartbeat", agent.DefaultHeartbeat, "interval between reports")
 	grace := flag.Duration("grace", executor.DefaultGrace, "time between SIGTERM and SIGKILL when a task is stopped")
-	isolation := flag.String("isolation", "cgroup", "how limits are enforced: cgroup, or none to not enforce them")
+	isolation := flag.String("isolation", "cgroup", "how limits are enforced: cgroup, or none to not enforce them; such a worker gets no jobs with -kill-when-disconnected")
 	flag.Parse()
 	if err := run(*name, *peers, *dir, *cpu, *memory, *isolation, *heartbeat, *grace); err != nil {
 		slog.Error("exiting", "err", err)
@@ -83,8 +84,9 @@ func run(name, peerList, dir, cpu, memory, isolation string, heartbeat, grace ti
 	slog.Info("started", "worker", name,
 		"cpu", cluster.FormatCPU(capacity.CPUMilli), "memory", cluster.FormatMemory(capacity.MemoryBytes))
 	agent.Run(ctx, agent.Config{
-		Worker:    cluster.Registration{Worker: name, Capacity: capacity},
+		Worker:    cluster.Registration{Worker: name, Capacity: capacity, Watchdog: cgroup != ""},
 		Heartbeat: heartbeat,
+		Clock:     executor.Clock,
 	}, c, exec, exec.Ended())
 	slog.Info("stopped", "worker", name)
 	return nil

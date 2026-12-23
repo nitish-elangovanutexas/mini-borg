@@ -25,6 +25,10 @@ const cgroupTests = "MINI_BORG_CGROUP_TESTS"
 const allocate = "MINI_BORG_TEST_ALLOCATE"
 
 func TestMain(m *testing.M) {
+	WatchdogMain()
+	if dir := os.Getenv(actAsWorker); dir != "" {
+		worker(dir)
+	}
 	if s := os.Getenv(allocate); s != "" {
 		mib, err := strconv.Atoi(s)
 		if err != nil {
@@ -97,7 +101,7 @@ func TestCPULimit(t *testing.T) {
 		{1500, 0.50, 1.60},
 	} {
 		e := newIsolatedExecutor(t, t.TempDir())
-		e.Start(testKey, limited(c.milli, 64, spin))
+		e.Start(testKey, limited(c.milli, 64, spin), 0)
 		waitPID(t, e)
 		got := cores(t, e.testGroup(testKey), 1500*time.Millisecond)
 		t.Logf("limit %d milli-cores: used %.3f cores", c.milli, got)
@@ -114,15 +118,15 @@ func TestCPULimit(t *testing.T) {
 func TestMemoryLimit(t *testing.T) {
 	e := newIsolatedExecutor(t, t.TempDir())
 	neighbour := agent.Key{Task: cluster.TaskID{Job: 8}, Epoch: 1}
-	e.Start(neighbour, limited(100, 64, "sleep 1000"))
+	e.Start(neighbour, limited(100, 64, "sleep 1000"), 0)
 
 	// The memory is used by a child, but the whole task has to end.
 	script := fmt.Sprintf("%s=100 %s; echo survived", allocate, os.Args[0])
-	e.Start(testKey, limited(1000, 200, script))
+	e.Start(testKey, limited(1000, 200, script), 0)
 	if got := waitEnd(t, e); !got.OK() {
 		t.Errorf("100 MiB with a limit of 200 MiB: exit = %+v", got)
 	}
-	e.Start(testKey, limited(1000, 50, script))
+	e.Start(testKey, limited(1000, 50, script), 0)
 	if got, want := waitEnd(t, e), (cluster.Exit{Code: -1, Reason: "out of memory: used more than 50MiB"}); got != want {
 		t.Errorf("100 MiB with a limit of 50 MiB: exit = %+v, want %+v", got, want)
 	}
@@ -144,7 +148,7 @@ func TestMemoryLimit(t *testing.T) {
 // A process can leave its process group and its session, but not its cgroup.
 func TestEscapedChildrenAreKilled(t *testing.T) {
 	e := newIsolatedExecutor(t, t.TempDir())
-	e.Start(testKey, limited(1000, 64, "env -i setsid sleep 1000 & echo $!; sleep 0.1"))
+	e.Start(testKey, limited(1000, 64, "env -i setsid sleep 1000 & echo $!; sleep 0.1"), 0)
 	if got := waitEnd(t, e); !got.OK() {
 		t.Errorf("exit = %+v", got)
 	}
@@ -182,7 +186,7 @@ func TestLeftoverCgroupIsDestroyed(t *testing.T) {
 	if err := orphan.Wait(); err == nil || !strings.Contains(err.Error(), "killed") {
 		t.Errorf("the leftover process ended with %v, want it killed", err)
 	}
-	second.Start(testKey, limited(1000, 64, "true"))
+	second.Start(testKey, limited(1000, 64, "true"), 0)
 	if got := waitEnd(t, second); !got.OK() {
 		t.Errorf("exit after recovery = %+v", got)
 	}

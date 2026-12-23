@@ -31,7 +31,11 @@ func Plan(s *cluster.State, limit int) []cluster.Placement {
 	var plan []cluster.Placement
 	// Free resources only shrink within a plan, so a request that found no room
 	// need not be tried again. This keeps a long queue of equal tasks cheap.
-	hopeless := map[cluster.Resources]bool{}
+	type request struct {
+		need     cluster.Resources
+		watchdog bool
+	}
+	hopeless := map[request]bool{}
 	spread := map[cluster.JobID]map[string]int{} // tasks per worker, for Spread jobs
 	for _, id := range s.Pending() {
 		if len(plan) == limit {
@@ -39,7 +43,8 @@ func Plan(s *cluster.State, limit int) []cluster.Placement {
 		}
 		job := s.Job(id.Job)
 		need := job.Spec.Resources
-		if hopeless[need] {
+		kind := request{need, job.Spec.KilledOnDisconnect()}
+		if hopeless[kind] {
 			continue
 		}
 		var siblings map[string]int
@@ -49,9 +54,9 @@ func Plan(s *cluster.State, limit int) []cluster.Placement {
 			}
 			siblings = spread[id.Job]
 		}
-		best := choose(candidates, need, siblings)
+		best := choose(candidates, job.Spec, siblings)
 		if best == nil {
-			hopeless[need] = true
+			hopeless[kind] = true
 			continue
 		}
 		best.free = best.free.Sub(need)
@@ -65,20 +70,20 @@ func Plan(s *cluster.State, limit int) []cluster.Placement {
 	return plan
 }
 
-// choose filters the workers that have room and returns the one that scores
+// choose filters the workers that accept the task and returns the one that scores
 // best, or nil. Ties go to the first name.
 //
 // Best fit takes the worker with the least left over. Spread, chosen by passing
 // siblings, takes the one with the fewest tasks of the same job and among those
 // the emptiest.
-func choose(candidates []*candidate, need cluster.Resources, siblings map[string]int) *candidate {
+func choose(candidates []*candidate, spec cluster.JobSpec, siblings map[string]int) *candidate {
 	var best *candidate
 	var bestLeft float64
 	for _, c := range candidates {
-		if !need.Fits(c.free) {
+		if !c.worker.Accepts(spec, c.free) {
 			continue
 		}
-		left := fractionLeft(c, need)
+		left := fractionLeft(c, spec.Resources)
 		better := best == nil
 		switch {
 		case better:

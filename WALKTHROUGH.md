@@ -80,6 +80,9 @@ Scheduler and workers:
 | Tokens such as sessions and incarnations are log indexes | Random numbers, or counters kept by clients | They are unique without coordination and ordered in time, and a deposed leader cannot hand them out |
 | Agent and controller are synchronous, with thin concurrent shells | One concurrent implementation of each | The same argument as for `Replica`: the simulator runs the code that makes the decisions |
 | Tasks are killed when their agent restarts | Adopting running processes | A process that is not a child cannot be waited for in the usual way, so its exit code would be lost. Restarting is simpler, and tasks have to survive it anyway |
+| A cut-off worker keeps its tasks unless the job says otherwise | Always killing them; never killing them | Both answers are right for some jobs. A stateless service is better off running twice than not at all, and must not depend on the control plane. A job that writes to one file is not |
+| The lease of a worker is renewed through the log | Every answer of a leader renews it | A node can lead no more and not know it. Its answers would keep a task alive that others consider dead. Mutation `cluster/16` is this design, and in the simulator it leaves old copies running |
+| A watchdog process per task enforces the deadline | A timer in the agent | The agent may hang or be killed, and that is one of the reasons for silence |
 | A worker without a delegated cgroup refuses to start | Falling back to no limits with a warning | The scheduler counts on the limits. One task without them can take memory that was promised to others, and nobody reads warnings |
 
 ## Does the test harness work?
@@ -114,19 +117,24 @@ Scheduler and workers (`test/mutations/cluster`):
 
 | Rule removed | Targeted test that fails | Simulator |
 |---|---|---|
-| 01 Check capacity when a placement is applied | `TestPlaceChecksCapacityWhenApplied` and 1 more | Overcommit in the state, e.g. seed 130 |
-| 02 Match a report's epoch | `TestStaleReportsAreIgnored` and 1 more | Result does not match the process, e.g. seed 5 |
+| 01 Check capacity when a placement is applied | `TestPlaceChecksCapacityWhenApplied` and 1 more | Overcommit in the state, e.g. seed 195 |
+| 02 Match a report's epoch | `TestStaleReportsAreIgnored` and 1 more | Result does not match the process, e.g. seed 1 |
 | 03 Deduplicate requests | `TestSessionsApplyOnce` and 1 more | One submission, two jobs, e.g. seed 1 |
-| 04 Refuse overtaken requests | `TestSessionsApplyOnce` | One submission, two jobs, e.g. seed 15 |
-| 05 Place only on live incarnations | `TestPlaceIgnoresPlacedTasksAndGoneWorkers` | Task on a lost worker, e.g. seed 1 |
-| 06 Hold resources until the process has ended | `TestStopKeepsResourcesUntilExit` | Overcommit on the machine, e.g. seed 12 |
-| 07 Ignore older versions | `TestIgnoresOldVersions` | An epoch is started twice, e.g. seed 9 |
-| 08 Register only while nothing runs | `TestFencedAgentStopsEverythingBeforeRegistering` | Overcommit on the machine, e.g. seed 15 |
+| 04 Refuse overtaken requests | `TestSessionsApplyOnce` | One submission, two jobs, e.g. seed 76 |
+| 05 Place only on live incarnations | `TestPlaceIgnoresPlacedTasksAndGoneWorkers` | Task on a lost worker, e.g. seed 5 |
+| 06 Hold resources until the process has ended | `TestStopKeepsResourcesUntilExit` and 1 more | Overcommit on the machine, e.g. seed 2 |
+| 07 Ignore older versions | `TestIgnoresOldVersions` and 1 more | An epoch is started twice, e.g. seed 5 |
+| 08 Register only while nothing runs | `TestFencedAgentStopsEverythingBeforeRegistering` | Overcommit on the machine, e.g. seed 2 |
 | 09 Remember exits until they are recorded | `TestRunsAndReports` and 3 more | An epoch is started twice, e.g. seed 1 |
-| 10 Give up on silent workers | `TestDeclaresSilentWorkerLost` and 2 more | Tasks never run, e.g. seed 1 |
-| 11 Keep sessions in snapshots | `TestRestoredStateContinuesAlike` | Nodes answer differently, e.g. seed 1 |
-| 12 Count running tasks after loading a snapshot | `TestRestoredStateContinuesAlike` | Nodes disagree on the state, e.g. seed 9 |
-| 13 Notice that a stop changes assignments | `TestAssignmentsChanged` | Unnoticed change, e.g. seed 1 |
+| 10 Give up on silent workers | `TestDeclaresSilentWorkerLost` and 3 more | Tasks never run, e.g. seed 4 |
+| 11 Keep sessions in snapshots | `TestRestoredStateContinuesAlike` | Nodes disagree on the state, e.g. seed 1 |
+| 12 Count running tasks after loading a snapshot | `TestRestoredStateContinuesAlike` | An epoch is started twice, e.g. seed 1 |
+| 13 Notice that a stop changes assignments | `TestAssignmentsChanged` | Unnoticed change, e.g. seed 2 |
+| 14 Wait before replacing a task that must not run twice | `TestMortalTaskIsNotReplacedBeforeItIsDead` and 3 more | Old process still alive, e.g. seed 2 |
+| 15 Allow for clock drift and a slow kill | `TestDisconnectTimeoutLimits` | Old process still alive, e.g. seed 22 |
+| 16 Renew leases only through the log | `TestLeaseCountsFromSending` and 1 more | Old process still alive, e.g. seed 83 |
+| 17 Start such a task only with a valid lease | `TestLeaseCountsFromSending` | Old process still alive, e.g. seed 121 |
+| 18 Begin the wait after the loss was seen | `TestWaitsUntilUnreachableTasksAreDead` | Not found |
 
 Limits (`test/mutations/executor`, run against real processes, without the simulator):
 
@@ -136,8 +144,11 @@ Limits (`test/mutations/executor`, run against real processes, without the simul
 | 02 Limit memory | `TestMemoryLimit` |
 | 03 End the whole task when memory runs out | `TestMemoryLimit` |
 | 04 Kill the cgroup of a crashed worker | `TestLeftoverCgroupIsDestroyed` |
+| 05 Keep the watchdog's pipe away from tasks | `TestTaskDiesWithoutItsWorker` |
+| 06 Kill at the deadline | `TestDeadlineCanBeExtendedAndKills` and 2 more |
 
-The seeds are valid for the simulator at commit `5b9fbc4`.
+The seeds are valid for the simulator in this version. `make mutation` prints them all;
+which three failing seeds it reports can vary a little, because they run in parallel.
 
 **How rule 01 became easy to find.** The simulator used to find the broken commit rule in
 1 of 6,000 seeds. Figure 8 needs a precise series of crashes, and then one more election
@@ -148,7 +159,8 @@ that the right node has to win. Two changes brought this to 149 of the same numb
   logs of all nodes, including what crashed nodes have on disk, and asks whether a node
   without that entry could still win an election (`commitIsFinal` in
   `internal/sim/checker.go`). In correct Raft the answer is always no. In broken code it is
-  often yes, long before anything visible goes wrong. This alone gave 44 of 6,000.
+  often yes, long before anything visible goes wrong. This alone gives 56 of 6,000
+  (measured with `Churn: 0` in `randomOptions`).
 - *Churn.* In some runs a new leader reaches only few of the others and is then lost. This
   leaves entries of several terms on few nodes each, which is where the rule matters.
 
@@ -157,6 +169,14 @@ backtracking hint usually lands exactly at the point of divergence, so a stale
 suffix is cut off before it could be committed. For check-quorum, the damage is
 lost availability during a fault, and the simulator demands progress only after
 faults stop.
+
+Scheduler rules 15 to 17 were at first caught by targeted tests only: 1,500 seeds found
+none of them. Faults ended before a lease did, and workers that were cut off from everybody
+got no wrong answers. What was missing is a rack that is cut off as a whole: its node, often
+the old leader, goes on answering the workers next to it from an old state, while the others
+wait for their tasks to die (`scheduleRackFault` in `internal/sim/worker.go`). Rule 18
+concerns a pause between two lines of code. Time in the simulator stands still there, so
+only a targeted test can find it.
 
 Scheduler rule 10 was at first caught only by a targeted test, because every simulated
 worker came back sooner or later. Now one machine may stay dead for good.
@@ -256,13 +276,32 @@ its first commit, so their seeds do not reproduce today.
   looks further only if that is news. This raised it by about 70% in the same setup. The simulator
   checks after every command that no change goes unmarked.
 
+### Long queues looked like a lost cluster
+
+- **Seeds:** 5235 and 8530 of the cluster workload, before `cmdSlow` depended on
+  `quiescing` in `internal/sim/worker.go`.
+- **Symptom:** `no recovery within 120s after faults stopped`, in 2 of 10,000 seeds.
+- **Cause:** the simulator had just got tasks that last up to 6 seconds, so that they
+  outlive leases. In these runs a single worker was able to run them, one after the other,
+  and was still busy with the queue when the time was up.
+- **Fix:** tasks that start after the faults are short again.
+- **Lesson:** a sweep of 1,000 seeds had passed. Changes of the simulator need the long one.
+
 ## Known limits
 
 - A node takes no part in anything while it writes a snapshot, and a snapshot must fit
   into one message of 256 MiB.
 - Cluster membership is fixed.
-- A partitioned worker keeps running its tasks, so a task can run twice at the same
-  time. Only the newer run is accepted. Tasks with outside effects must tolerate this.
+- By default a partitioned worker keeps running its tasks, so a task can run twice at the
+  same time. Only the newer run is accepted. Tasks with outside effects must tolerate this
+  or use `-kill-when-disconnected`.
+- `-kill-when-disconnected` relies on clocks and on a timely kill
+  ([DESIGN.md](DESIGN.md#tasks-that-must-not-run-twice) has the assumptions). It cannot
+  protect against a machine that sleeps or is paused, and goes on later. Only the resource
+  that the task writes to could, by refusing old epochs.
+- Tasks run as the user of the worker. A malicious one can leave its cgroup or kill the
+  agent, so limits protect against mistakes only.
+- All nodes and workers must run the same version. Nothing negotiates new commands.
 - A task that is always overtaken by smaller ones can wait forever; there are no
   priorities and no reservations.
 - The control plane trusts workers. A worker that reports wrong results is believed.

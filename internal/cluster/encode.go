@@ -30,13 +30,15 @@ func decodeState(b []byte) (*State, error) {
 		w.tasks, w.changed = map[TaskID]struct{}{}, s.version
 		s.workers[w.Name] = w
 	}
-	for _, j := range e.Jobs { // in ascending order, as the pending queue needs it
+	for _, j := range e.Jobs { // in ascending order, as the queues need it
 		s.jobs[j.ID] = j
 		for i, t := range j.Tasks {
 			id := TaskID{j.ID, i}
 			switch {
 			case t.State == Pending:
 				s.pending = append(s.pending, id)
+			case t.State == Unreachable:
+				s.unreachable = append(s.unreachable, id)
 			case t.State.Placed():
 				w := s.current(t.Worker, t.Incarnation)
 				if w == nil {

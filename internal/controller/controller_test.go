@@ -213,9 +213,102 @@ func TestCommandsStaySmall(t *testing.T) {
 			Exit: &cluster.Exit{Code: -1, Reason: string(make([]byte, cluster.MaxReasonBytes))},
 		})
 	}
-	for what, c := range map[string]cluster.Command{"place": place, "report": {Report: &report}} {
+	var renew, dead cluster.Command
+	for range maxRenewals {
+		renew.Renew = append(renew.Renew, cluster.Renewal{Worker: name, Incarnation: 1 << 60, SentAt: 1 << 60})
+	}
+	for range maxDead {
+		dead.Dead = append(dead.Dead, cluster.Execution{Task: cluster.TaskID{Job: 1 << 60, Index: cluster.MaxReplicas}, Epoch: 1 << 60})
+	}
+	for what, c := range map[string]cluster.Command{"place": place, "report": {Report: &report}, "renew": renew, "dead": dead} {
 		if n := len(c.Encode()); n > limit {
 			t.Errorf("%s command has %d bytes, limit %d", what, n, limit)
 		}
+	}
+}
+
+// mortal submits a job with a DisconnectTimeout and places it on a new worker.
+func (f *fixture) mortal(worker string) (incarnation uint64) {
+	w := f.apply(cluster.Command{Register: &cluster.Registration{
+		Worker: worker, Capacity: cluster.Resources{CPUMilli: 1, MemoryBytes: 1}, Watchdog: true,
+	}})
+	session := f.apply(cluster.Command{OpenSession: true})
+	job := f.apply(cluster.Command{Session: session, Seq: 1, Submit: &cluster.JobSpec{
+		Name: "job", Command: []string{"x"}, Replicas: 1, DisconnectTimeout: time.Second,
+		Resources: cluster.Resources{CPUMilli: 1, MemoryBytes: 1}, Strategy: cluster.BestFit,
+	}})
+	f.apply(cluster.Command{Place: []cluster.Placement{{Task: cluster.TaskID{Job: cluster.JobID(job)}, Worker: worker, Incarnation: w}}})
+	return w
+}
+
+func (f *fixture) dead() (n int) {
+	for _, c := range f.proposed {
+		n += len(c.Dead)
+	}
+	return n
+}
+
+func TestWaitsUntilUnreachableTasksAreDead(t *testing.T) {
+	f := newFixture(t)
+	w := f.mortal("a")
+	f.apply(cluster.Command{Lost: &cluster.Lost{Worker: "a", Incarnation: w}})
+	wait := cluster.JobSpec{DisconnectTimeout: time.Second}.DeadAfter()
+
+	// This step may have read the clock long before the loss was committed.
+	f.step(0)
+	f.step(wait)
+	if f.dead() != 0 {
+		t.Fatal("the wait began before the loss was certain to be committed")
+	}
+	f.step(wait - 1)
+	if f.dead() != 0 {
+		t.Fatal("declared dead too early")
+	}
+	f.step(1)
+	f.step(1) // must not propose it again
+	if f.dead() != 1 {
+		t.Fatalf("%d executions declared dead, want 1", f.dead())
+	}
+
+	// A new leader does not know how long the old one has waited.
+	f.term++
+	f.step(0)
+	f.step(0)
+	f.step(wait - 1)
+	if f.dead() != 1 {
+		t.Error("a new leader did not wait")
+	}
+	f.step(1)
+	if f.dead() != 2 {
+		t.Error("a new leader does not finish the wait")
+	}
+}
+
+// Leases cost log entries, so only those who need one get it, and reports that arrive
+// while an entry is on its way share the next one.
+func TestRenewsLeases(t *testing.T) {
+	f := newFixture(t)
+	plain := f.register("plain")
+	a, b := f.mortal("a"), f.mortal("b")
+	f.step(0)
+	report := func(worker string, incarnation uint64, at time.Duration) {
+		f.c.Heartbeat(f.now, cluster.WorkerReport{Worker: worker, Incarnation: incarnation, SentAt: at})
+	}
+	report("plain", plain, 1)
+	if len(f.proposed) != 0 {
+		t.Fatalf("proposed %+v for a worker without such tasks", f.proposed)
+	}
+	report("b", b, 2)
+	report("b", b, 3)
+	report("a", a, 4)
+	report("b", b, 5)
+	if len(f.proposed) != 1 {
+		t.Fatalf("%d proposals at once, want 1", len(f.proposed))
+	}
+	f.commitAll()
+	f.step(StepInterval)
+	want := []cluster.Renewal{{Worker: "a", Incarnation: a, SentAt: 4}, {Worker: "b", Incarnation: b, SentAt: 5}}
+	if len(f.proposed) != 1 || !slices.Equal(f.proposed[0].Renew, want) {
+		t.Errorf("proposed %+v, want %+v", f.proposed, want)
 	}
 }

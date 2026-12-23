@@ -55,6 +55,9 @@ flowchart LR
 - Placement by free CPU and memory, best fit or spread.
 - Tasks as Linux processes with CPU and memory limits enforced by cgroups v2. A task that
   runs out of memory is killed as a whole, and `mbctl inspect` says why.
+- `-kill-when-disconnected 10s`, for jobs that must not run twice at the same time: a
+  worker that is cut off kills the task, and the replacement waits until the old process
+  must be dead. See [the tradeoff](#never-twice-or-always-available).
 - Raft without libraries: leader election with pre-vote and check-quorum, log
   replication with fast conflict backtracking, a checksummed write-ahead log, snapshots
   with log compaction, and InstallSnapshot.
@@ -67,11 +70,11 @@ networking between tasks, priorities.
 
 ## Run it
 
-You need Go on Linux with cgroups v2 and a systemd user session. Go 1.21 and later download the toolchain version pinned in
-`go.mod` by themselves.
+You need Go on Linux with cgroups v2 and a systemd user session. Go 1.21 and later
+download the toolchain version pinned in `go.mod` by themselves.
 
 ```
-make demo              # 3 nodes, 3 workers; run out of memory, kill -9 a worker, then the leader
+make demo              # 3 nodes, 3 workers; run out of memory, kill -9 a worker, then the leader, suspend a worker
 scripts/demo.sh 5      # the same with 5 nodes
 ```
 
@@ -91,6 +94,23 @@ The output of a task is in the worker's directory under `tasks/<job>.<index>.<ep
 Nothing is authenticated, and whoever can reach a node can run commands on the workers.
 Use it only on a trusted network.
 
+### Never twice, or always available
+
+If a worker falls silent, nobody can tell whether it is dead or only cut off. Each job
+chooses what happens then:
+
+| | Default | `-kill-when-disconnected T` |
+|---|---|---|
+| Replacement starts | when the worker is declared lost, after 3 s | 1.01 × T + 2 s later than that |
+| The old task may run at the same time | yes, until its worker reconnects | no |
+| An outage of the control plane | does not touch running tasks | kills them after T |
+| Relies on clocks | no | they run at the same rate within 1%, and a kill takes at most 2 s |
+
+The exclusion holds only under the assumptions in
+[DESIGN.md](DESIGN.md#tasks-that-must-not-run-twice). In particular, a machine that sleeps
+or is paused past the deadline runs the task for a moment when it goes on. T should be at
+least 5 s, so that a change of the leader does not kill anything.
+
 ## Test it
 
 ```
@@ -105,7 +125,9 @@ make mutation                # break the code on purpose; tests must notice
 After every simulated event the harness checks election safety, log matching, leader
 completeness and state machine safety. With the scheduler on top it also checks that no
 worker is overcommitted, neither on record nor in reality, and that no task has two
-accepted assignments. After each run the cluster must recover, every job that fits must
+accepted assignments. A task with `-kill-when-disconnected` must have no process left
+anywhere when it is given up, although workers hang, their clocks run 1% too fast or too
+slow, and kills take up to 2 s. After each run the cluster must recover, every job that fits must
 have run, and client histories must be linearizable, using
 [porcupine](https://github.com/anishathalye/porcupine). A failure prints the seed that
 reproduces it.
@@ -124,12 +146,16 @@ deployment. `make bench` and `make sweep SEEDS=10000 START=1` reproduce them.
 | Workload | Leaders elected | Node crashes | Partitions | Snapshots taken / received | Entries committed | Also |
 |---|---|---|---|---|---|---|
 | Raft with a key-value store | 64,929 | 157,519 | 131,741 | 123,599 / 11,763 | 396,696 | 300,257 completed client operations |
-| Scheduler with workers | 64,687 | 157,857 | 131,338 | 272,975 / 15,976 | 773,635 | 82,827 jobs, 171,439 processes, 28,780 worker crashes, 59,146 worker partitions |
+| Scheduler with workers | 55,171 | 118,406 | 98,302 | 687,950 / 27,934 | 1,866,949 | 166,356 jobs, 284,114 processes, 19,901 worker crashes, 22,009 worker hangs, 36,957 worker partitions, 6,116 racks cut off |
+
+In the second workload, 116,482 processes belonged to jobs with `-kill-when-disconnected`.
+The control plane had to wait for the death of 24,712 of them without hearing from their
+worker, and none was still alive after the wait.
 
 CI runs seeds 1 to 1,500 on every push, and a weekly job runs 20,000 random ones.
 
-Breaking any one of 32 rules on purpose makes at least one test fail. The simulator
-alone finds 26 of the 28 that concern it. The
+Breaking any one of 39 rules on purpose makes at least one test fail. The simulator
+alone finds 30 of the 33 that concern it. The
 [walkthrough](WALKTHROUGH.md#does-the-test-harness-work) has the details.
 
 ### Resource limits

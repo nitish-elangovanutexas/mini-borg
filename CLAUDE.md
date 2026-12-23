@@ -6,7 +6,8 @@ plan and WALKTHROUGH.md for why things are the way they are.
 ## Status
 
 All three milestones are complete: Raft under fault tests; scheduler, workers and
-`mbctl`; snapshots, cgroup limits and benchmarks.
+`mbctl`; snapshots, cgroup limits and benchmarks. Jobs can ask that their tasks die when
+a worker is cut off (`-kill-when-disconnected`).
 
 ## Commands
 
@@ -38,7 +39,7 @@ One test: `go test ./internal/raft -run TestFigure8`.
 | `internal/scheduler` | Placement: a pure function of the state |
 | `internal/controller` | What the leader does: place, record reports, expire workers. No goroutines |
 | `internal/agent` | Worker protocol. `Agent` is synchronous, `Run` adds goroutines and streams |
-| `internal/executor` | Runs tasks as Linux processes in cgroups (`cgroup.go`) |
+| `internal/executor` | Runs tasks as Linux processes in cgroups (`cgroup.go`), with a watchdog process for tasks that have a deadline (`watchdog.go`) |
 | `internal/server`, `internal/client` | gRPC APIs, both ends; `internal/wire` converts types |
 | `internal/sim` | Deterministic simulator, for tests only. `world.go` has nodes, network and faults; workloads are `raft` (`kv.go`, `client.go`) and `cluster` (`cluster.go`, `worker.go`) |
 | `proto/raftpb`, `proto/clusterpb` | Protobuf schemas and generated code |
@@ -82,6 +83,12 @@ Breaking one of these is a correctness bug even if the tests pass.
     workers look at nothing else.
 17. A new log file gets its name only after its contents are durable, and nothing is
     acknowledged before the directory is synced. A damaged first frame is corruption.
+18. A task with a `DisconnectTimeout` is placed again only after a `Dead` command, a
+    report of its exit, or a registration that names the incarnation it ran on.
+19. A lease counts from when the worker sent a report, and is renewed only by a command.
+    The wait for its end begins at a time read after the loss was seen in the state.
+20. Programs that use `internal/executor` call `executor.WatchdogMain` first in `main`.
+    Nothing but the agent may hold the write end of a watchdog's pipe.
 
 ## Conventions
 

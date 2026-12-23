@@ -38,6 +38,9 @@ type Config struct {
 	Worker    cluster.Registration
 	Heartbeat time.Duration // default DefaultHeartbeat
 	Logger    *slog.Logger  // default slog.Default()
+	// Clock must be the clock by which the runtime enforces deadlines. It may be left
+	// out if Worker.Watchdog is not set.
+	Clock func() time.Duration
 }
 
 // Run drives an agent until ctx ends, then stops all processes. ended delivers
@@ -48,6 +51,13 @@ func Run(ctx context.Context, cfg Config, cp ControlPlane, runtime Runtime, ende
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.Clock == nil {
+		if cfg.Worker.Watchdog {
+			panic("agent: a worker with a watchdog needs a clock")
+		}
+		begin := time.Now()
+		cfg.Clock = func() time.Duration { return time.Since(begin) }
 	}
 	d := &driver{
 		cfg:        cfg,
@@ -139,20 +149,21 @@ func (d *driver) run(ctx context.Context, ended <-chan Ended) {
 }
 
 func (d *driver) handle(as cluster.Assignments) {
-	before, _ := d.agent.Report()
-	d.agent.Handle(as)
-	after, ok := d.agent.Report()
+	waited := d.agent.Waiting()
+	before, _ := d.agent.Report(0)
+	d.agent.Handle(d.cfg.Clock(), as)
+	after, ok := d.agent.Report(0)
 	if !ok && before.Incarnation != 0 {
 		d.log.Warn("declared lost by the control plane, stopping all tasks", "incarnation", before.Incarnation)
 	}
-	if !reflect.DeepEqual(before, after) {
-		d.report() // tell without waiting for the next heartbeat
+	if !reflect.DeepEqual(before, after) || d.agent.Waiting() && !waited {
+		d.report() // without waiting for the next heartbeat
 	}
 }
 
 // report queues the current state for the control plane.
 func (d *driver) report() {
-	r, ok := d.agent.Report()
+	r, ok := d.agent.Report(d.cfg.Clock())
 	if !ok || d.conn == nil {
 		return
 	}
@@ -165,8 +176,10 @@ func (d *driver) report() {
 
 func (d *driver) register(ctx context.Context) {
 	d.registering = true
+	r := d.cfg.Worker
+	r.Previous = d.agent.Previous()
 	go func() {
-		id, err := d.cp.Register(ctx, d.cfg.Worker)
+		id, err := d.cp.Register(ctx, r)
 		if err != nil && ctx.Err() == nil {
 			d.log.Error("cannot register", "err", err)
 			pause(ctx, d.cfg.Heartbeat)

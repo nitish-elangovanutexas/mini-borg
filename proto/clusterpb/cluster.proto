@@ -57,6 +57,9 @@ message JobSpec {
   Resources resources = 4; // per task
   string strategy = 5; // best-fit or spread
   int32 max_retries = 6;
+  // If not 0, a worker kills the tasks once it has been without contact for this
+  // long, and they are not placed again before they must be dead.
+  int64 disconnect_timeout_ms = 7;
 }
 
 message SubmitRequest {
@@ -80,6 +83,7 @@ message StopResponse {}
 message Exit {
   int32 code = 1;
   string reason = 2;
+  bool disconnected = 3; // killed because of the disconnect timeout
 }
 
 message Task {
@@ -130,6 +134,8 @@ message ListWorkersResponse {
 message RegisterRequest {
   string worker = 1;
   Resources capacity = 2;
+  bool watchdog = 3; // can kill tasks that have a disconnect timeout
+  uint64 previous = 4; // the agent's previous incarnation, or 0
 }
 
 message RegisterResponse {
@@ -151,6 +157,7 @@ message WorkerReport {
   string worker = 1;
   uint64 incarnation = 2;
   repeated TaskReport tasks = 3;
+  int64 sent_at_ns = 4; // on the worker's clock; opaque to the control plane
 }
 
 message Assignment {
@@ -166,4 +173,7 @@ message Assignments {
   uint64 version = 3;
   bool fenced = 4;
   repeated Assignment tasks = 5;
+  // sent_at_ns of a report whose arrival is committed. Disconnect timeouts count
+  // from it.
+  int64 renewed_ns = 6;
 }
