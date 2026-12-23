@@ -268,12 +268,15 @@ its first commit, so their seeds do not reproduce today.
 ### Every command woke every worker's stream
 
 - **Seed:** none; found by the first throughput measurement.
-- **Symptom:** about 1,000 jobs placed per second, the same on a RAM disk, so fsync was not
-  the limit. The leader used 2.7 cores, and 42% of that in `Connect`.
+- **Symptom:** far fewer jobs placed per second than expected, the same on a RAM disk, so
+  fsync was not the limit. A profile of the leader pointed at `Connect`.
 - **Cause:** each applied command woke the streams of all 100 workers. Each collected and
   sorted its worker's assignments while it held the lock that the next command needed.
 - **Fix:** the state remembers when each worker's assignments last changed, and a stream
-  looks further only if that is news. This raised it by about 70% in the same setup. The simulator
+  looks further only if that is news. In the present code this makes the
+  difference between about 1,370 and 2,270 jobs per second (medians of 4 and 5 runs of
+  `bin/bench throughput -runs 1`, taken in turns on an idle machine). To see it, let the
+  condition in `internal/server/worker.go` always be true. The simulator
   checks after every command that no change goes unmarked.
 
 ### Long queues looked like a lost cluster
