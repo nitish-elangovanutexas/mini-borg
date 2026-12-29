@@ -246,7 +246,7 @@ its first commit, so their seeds do not reproduce today.
 
 ### The simulator forbade something harmless
 
-- **Seed:** 1766 of the cluster workload, at commit `e897457`.
+- **Seed:** 1766 of the cluster workload, at commit `b4bf57f`.
 - **Symptom:** `2.0 runs as epoch 1 on w3 and as epoch 2 on w1, both in good standing`.
 - **Cause:** w3 had already been declared lost. It then heard from a node that lagged
   behind and started the task that this node still listed. The check looked only at the
